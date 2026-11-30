@@ -776,6 +776,9 @@ fn sync_encoders(state: &AppState, launchkey: &mut launchkey::Launchkey) {
 }
 
 #[cfg(test)]
+pub mod testing;
+
+#[cfg(test)]
 mod tests {
     use mock_instant::thread_local::MockClock;
     use std::sync::Arc;
@@ -785,48 +788,15 @@ mod tests {
     use crate::tracker::Select;
     use crate::waveform;
 
+    use super::testing::{
+        Channels, empty_status, file_backed_state, process_jobs, reply_to, runner_with_jobs,
+        take_shown,
+    };
     use super::*;
 
     /// Returns the text of `state`'s current message, or "" when there is none.
     fn current_message(state: &AppState) -> &str {
         state.messages.current().map_or("", |m| m.text.as_str())
-    }
-
-    /// Stands in for the processing thread: evaluates each job sent to
-    /// `jobs`, including those the replies' effects send, and hands its reply
-    /// to `runner`.
-    fn process_jobs(
-        runner: &mut EffectRunner,
-        state: &mut AppState,
-        world: &mut World,
-        jobs: &mpsc::Receiver<processing::Job>,
-    ) {
-        let environment = environment::Environment::new(44100, 90, std::path::PathBuf::new());
-        while let Ok(job) = jobs.try_recv() {
-            runner.finish(state, world, reply_to(&environment, job));
-        }
-    }
-
-    /// Returns the processing thread's reply to `job`, worked out in
-    /// `environment`.
-    fn reply_to(environment: &environment::Environment, job: processing::Job) -> processing::Reply {
-        match job {
-            processing::Job::Program(input) => {
-                processing::Reply::Program(processing::process(environment, &input))
-            }
-            processing::Job::Load { source, input_path } => {
-                processing::Reply::Loaded(processing::load(environment, source, input_path))
-            }
-        }
-    }
-
-    fn empty_status() -> tracker::Status<WaveformId> {
-        tracker::Status {
-            buffer_start: Instant::now(),
-            start_times: Vec::new(),
-            tracker_load: None,
-            allocations: None,
-        }
     }
 
     /// The mark of the slider labelled `label` owned by the program at
@@ -942,22 +912,6 @@ mod tests {
         assert_eq!(marks, vec![(slider_mark(0, "vol"), 1.0)]);
     }
 
-    /// Returns a runner whose channels the test holds: the tracker's commands
-    /// and the processing thread's jobs.
-    fn runner_with_jobs() -> (
-        EffectRunner,
-        mpsc::Receiver<tracker::Command<WaveformId, MarkId>>,
-        mpsc::Receiver<processing::Job>,
-    ) {
-        let (command_sender, command_receiver) = mpsc::channel();
-        let (slider_sender, _slider_receiver) = mpsc::channel();
-        let (job_sender, job_receiver) = mpsc::channel();
-        let player = player::Player::new(90, 4, command_sender);
-        let environment = environment::Environment::new(44100, 90, std::path::PathBuf::new());
-        let runner = EffectRunner::new(player, environment, slider_sender, job_sender);
-        (runner, command_receiver, job_receiver)
-    }
-
     /// Valid source with one audible waveform program, `audible`, in slot A:1.
     const AUDIBLE_SOURCE: &str = "#{level_db=0}\naudible = noise | fin(time - 1);\n";
 
@@ -967,18 +921,6 @@ mod tests {
             .expect("test source should parse")
     }
 
-    /// Returns the text of each `ShowMessage` effect `runner` has run since
-    /// the last call, oldest first, and forgets the effects it has run.
-    fn take_shown(runner: &mut EffectRunner) -> Vec<String> {
-        std::mem::take(&mut runner.ran)
-            .into_iter()
-            .filter_map(|effect| match effect {
-                Effect::ShowMessage(_, text) => Some(text),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Loads `AUDIBLE_SOURCE` as at startup, then dispatches `action` while the
     /// tracker reports `status`. Returns the commands the dispatch sent to the
     /// tracker and the text of the `ShowMessage` effects it ran.
@@ -986,7 +928,14 @@ mod tests {
         status: &tracker::Status<WaveformId>,
         action: actions::Action,
     ) -> (Vec<tracker::Command<WaveformId, MarkId>>, Vec<String>) {
-        let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = state_with_audible_source();
         let mut world = World {
             launchkey: None,
@@ -1079,7 +1028,14 @@ mod tests {
     /// the controller alone.
     #[test]
     fn selecting_another_program_syncs_the_controller() {
-        let (mut runner, _command_receiver, _job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: _job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = AppState::from_source(
             "#{level_db=0}\none = 1 | fin(time - 1);\n\
              #{level_db=0}\ntwo = 2 | fin(time - 1);\n"
@@ -1119,7 +1075,14 @@ mod tests {
     /// as an immediate evaluation would have.
     #[test]
     fn leaving_edit_mode_applies_when_the_reply_arrives() {
-        let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = state_with_audible_source();
         state.mode = actions::Mode::Edit {
             cursor_position: 0,
@@ -1155,7 +1118,14 @@ mod tests {
     /// returns to.
     #[test]
     fn a_failed_evaluation_reports_into_edit_mode() {
-        let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = state_with_audible_source();
         state
             .programs
@@ -1198,7 +1168,14 @@ mod tests {
     /// The effects that read a result run only once it is recorded.
     #[test]
     fn success_effects_wait_for_the_result() {
-        let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = state_with_audible_source();
         let status = empty_status();
         let mut world = World {
@@ -1234,7 +1211,14 @@ mod tests {
     /// error stays on the status line.
     #[test]
     fn a_failure_runs_only_its_failure_effects() {
-        let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = AppState::from_source(
             "#{level_db=0}\nw = time | fin(\"a\");\n".to_string(),
             std::path::PathBuf::new(),
@@ -1270,7 +1254,14 @@ mod tests {
     /// until the next batch. Every message is queued for echoing.
     #[test]
     fn a_warning_outranks_the_success_message_until_the_next_batch() {
-        let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = AppState::from_source(
             "#{level_db=0}\nw = let f = fn(x) => nth(2.5, [1, 2]) in time;\n".to_string(),
             std::path::PathBuf::new(),
@@ -1321,7 +1312,14 @@ mod tests {
     /// status line rather than the toggle's message.
     #[test]
     fn a_failed_sequencer_toggle_shows_its_error() {
-        let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = AppState::from_source(
             "on_beats = fn(w) => fn(bs) => w;\n\
              #{level_db=0}\n\
@@ -1373,7 +1371,14 @@ mod tests {
     /// already playing against the new text, and drops a removed step's.
     #[test]
     fn a_sequencer_toggle_keeps_the_playing_steps_marks_current() {
-        let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = AppState::from_source(
             "on_beats = fn(w) => fn(bs) => w;\n\
              #{level_db=0}\n\
@@ -1447,7 +1452,14 @@ mod tests {
     /// effects and all.
     #[test]
     fn a_result_for_replaced_text_is_dropped() {
-        let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = state_with_audible_source();
         state.messages.post(Severity::Info, "before");
         let status = empty_status();
@@ -1483,7 +1495,14 @@ mod tests {
     /// own result is recorded.
     #[test]
     fn the_last_result_plays_until_the_next_is_recorded() {
-        let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = state_with_audible_source();
         let status = empty_status();
         let mut world = World {
@@ -1532,7 +1551,14 @@ mod tests {
     /// result still applies, so each of two quick edits runs its effects.
     #[test]
     fn an_older_result_applies_while_a_newer_job_is_pending() {
-        let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let mut state = state_with_audible_source();
         let status = empty_status();
         let mut world = World {
@@ -1789,21 +1815,18 @@ mod tests {
         assert!(!current_message(&state).is_empty());
     }
 
-    /// Returns a state over `source`, backed by a fresh temporary file named
-    /// for `test` that holds it, and that file's path.
-    fn file_backed_state(test: &str, source: &str) -> (AppState, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("tuun_{}_{}.tuun", test, std::process::id()));
-        std::fs::write(&path, source).unwrap();
-        let state = AppState::from_source(source.to_string(), path.clone())
-            .expect("test source should parse");
-        (state, path)
-    }
-
     /// A source that doesn't parse leaves playback, programs and keys as they
     /// were, and reports the error.
     #[test]
     fn a_failed_load_leaves_state_untouched() {
-        let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let (mut state, path) =
             file_backed_state("failed_load", "#{level_db=0}\ntone = 1 | fin(time - 1);\n");
         state.keys = Some(Keys {
@@ -1840,7 +1863,14 @@ mod tests {
     /// from, and the load installs after it.
     #[test]
     fn a_program_job_before_a_reload_applies_to_the_old_set() {
-        let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let (mut state, path) = file_backed_state(
             "job_before_reload",
             "#{level_db=0}\ntone = 1 | fin(time - 1);\n",
@@ -1892,7 +1922,14 @@ mod tests {
     /// the loaded set replaces the source it would write.
     #[test]
     fn update_source_is_skipped_while_a_set_loads() {
-        let (mut runner, _command_receiver, _job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: _job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let source = "#{level_db=0}\ntone = 1 | fin(time - 1);\n";
         let (mut state, path) = file_backed_state("skip_update", source);
         let status = empty_status();
@@ -1916,7 +1953,14 @@ mod tests {
     /// echoes each one's errors.
     #[test]
     fn the_startup_load_names_the_failed_programs() {
-        let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
+        let (
+            mut runner,
+            Channels {
+                commands: _command_receiver,
+                jobs: job_receiver,
+                ..
+            },
+        ) = runner_with_jobs(90, std::path::PathBuf::new());
         let source = "#{level_db=0}\ngood = 1 | fin(time - 1);\n\
                       #{level_db=0}\nbad = time | fin(\"a\");\n";
         let mut state = AppState::from_source(source.to_string(), std::path::PathBuf::new())
