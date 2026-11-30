@@ -68,7 +68,7 @@ The checklist below applies to every test except content checks, canaries, ignor
 - **Keep.**
 - **Rewrite** onto a more stable interface, or to check observable state instead of mirroring the code.
 - **Move** between unit and integration tests, to match its dependencies.
-- **Merge.** Tests that check one rule against different inputs become one test that iterates over named cases, so a failure names its case. Tests that check one rule at separate entry points keep every case but share one form of assertion; merging them into one table-driven test is the usual way to get that. Separate tests sharing a helper are fine when cases need different setup.
+- **Merge.** Tests that check one rule against different inputs become one test that iterates over named cases, so a failure names its case. Tests that check one rule at separate entry points keep every case but share one form of assertion; merging them into one table-driven test is the usual way to get that. Separate tests sharing a helper are fine when cases need different setup. A restore (undo, redo) is tested by the reactions it states, not once per action whose change it restores.
 - **Delete**, naming the test that still covers the behavior, or showing where the behavior was removed.
 - **Propose deletion** of a test that fails the checklist, even when no other test covers its behavior. The user approves each one.
 
