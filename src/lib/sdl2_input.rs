@@ -1,8 +1,8 @@
 use std::cell::Cell;
-use std::time::Instant;
 
 use crate::actions;
 use crate::actions::{Launch, Mode, PrefixKey};
+use crate::clock::Instant;
 use crate::programs::{PROGRAMS_PER_BANK, Program};
 
 /// Maps a QWERTY scancode to a MIDI note number for Keys (piano) mode.

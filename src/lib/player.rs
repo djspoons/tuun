@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 use std::time;
 
+use crate::clock::Instant;
 use crate::diagnostics::Source;
 use crate::environment::Environment;
 use crate::expr;
@@ -118,7 +119,7 @@ pub enum Start {
     NextMeasure,
     /// At the given instant. An instant already past plays from where the
     /// waveform would be by now, dropping what was missed.
-    At(time::Instant),
+    At(Instant),
 }
 
 /// What a launch plays, as its status text names it.
@@ -150,7 +151,7 @@ fn tracker_start(start: Start, status: &tracker::Status<WaveformId>) -> tracker:
     match start {
         Start::Now => tracker::Start::NOW,
         Start::NextMeasure => {
-            let now = time::Instant::now();
+            let now = Instant::now();
             tracker::Start::At(next_measure_start(status, now).unwrap_or_else(|| {
                 panic!(
                     "No next measure found at {:?}: {:?}",
@@ -361,14 +362,14 @@ impl Player {
     ) -> Option<String> {
         let program = set.program(program_index)?;
         let sequence = program.sequence()?;
-        let now = time::Instant::now();
+        let now = Instant::now();
         let anchor = WaveformId::Step {
             program: program_index,
             sixteenth: ANCHOR_SIXTEENTH,
         };
         // The cycle the family is in now, and the queued next cycle.
-        let mut cycle_start: Option<time::Instant> = None;
-        let mut next_cycle_start: Option<time::Instant> = None;
+        let mut cycle_start: Option<Instant> = None;
+        let mut next_cycle_start: Option<Instant> = None;
         for &(_, start) in status.start_times.iter().filter(|(id, _)| *id == anchor) {
             if start <= now {
                 cycle_start = Some(cycle_start.map_or(start, |s| s.max(start)));
@@ -451,7 +452,7 @@ impl Player {
     /// With `after`, only pending waveform starting at or after that instant
     /// are removed; earlier ones play out their current occurrence without
     /// repeating.
-    pub fn remove_pending(&self, selector: WaveformSelector, after: Option<time::Instant>) {
+    pub fn remove_pending(&self, selector: WaveformSelector, after: Option<Instant>) {
         let _ = self
             .sender
             .send(tracker::Command::RemovePending { selector, after });
@@ -702,10 +703,7 @@ fn silence_of_beats(beats: f32, tempo: u32) -> waveform::Waveform<MarkId> {
 /// Returns the first measure boundary after `now`: the earliest start of a
 /// Beats waveform, or `None` when `status` holds no Beats waveform starting
 /// after `now`.
-pub fn next_measure_start(
-    status: &tracker::Status<WaveformId>,
-    now: time::Instant,
-) -> Option<time::Instant> {
+pub fn next_measure_start(status: &tracker::Status<WaveformId>, now: Instant) -> Option<Instant> {
     measure_starts(status).filter(|&start| start > now).min()
 }
 
@@ -713,15 +711,13 @@ pub fn next_measure_start(
 /// `status` holds no Beats waveform starting by then.
 pub fn previous_measure_start(
     status: &tracker::Status<WaveformId>,
-    now: time::Instant,
-) -> Option<time::Instant> {
+    now: Instant,
+) -> Option<Instant> {
     measure_starts(status).filter(|&start| start <= now).max()
 }
 
 /// Returns the start of every Beats waveform in `status`.
-fn measure_starts(
-    status: &tracker::Status<WaveformId>,
-) -> impl Iterator<Item = time::Instant> + '_ {
+fn measure_starts(status: &tracker::Status<WaveformId>) -> impl Iterator<Item = Instant> + '_ {
     status
         .start_times
         .iter()
@@ -747,7 +743,8 @@ fn duration_from_beats_f32(tempo: u32, beats: f32) -> time::Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use mock_instant::thread_local::MockClock;
+    use std::time::Duration;
 
     use super::*;
     use crate::programs::{Evaluated, Outcome};
@@ -763,6 +760,7 @@ mod tests {
 
     #[test]
     fn measure_starts_bracket_now() {
+        MockClock::set_time(Duration::from_secs(60));
         let t0 = Instant::now();
         let mut status = empty_status();
         // Out of order, as the odd and even Beats waveforms interleave.
@@ -983,6 +981,7 @@ mod tests {
 
     #[test]
     fn play_step_schedules_this_cycle_when_sixteenth_is_ahead() {
+        MockClock::set_time(Duration::from_secs(60));
         let set = sequenced_set();
         let (player, receiver) = test_player();
 
@@ -1023,6 +1022,7 @@ mod tests {
 
     #[test]
     fn play_step_rolls_to_next_cycle_when_sixteenth_passed() {
+        MockClock::set_time(Duration::from_secs(60));
         let set = sequenced_set();
         let (player, receiver) = test_player();
 
@@ -1046,6 +1046,7 @@ mod tests {
 
     #[test]
     fn play_step_warns_when_passed_and_not_repeating() {
+        MockClock::set_time(Duration::from_secs(60));
         let set = sequenced_set();
         let (player, receiver) = test_player();
 
@@ -1063,6 +1064,7 @@ mod tests {
     /// a loop.
     #[test]
     fn play_step_does_not_repeat_into_a_one_shot_family() {
+        MockClock::set_time(Duration::from_secs(60));
         let set = sequenced_set_of("loop_after_beats=4", "[1, 2.5]");
         let (player, receiver) = test_player();
 

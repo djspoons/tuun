@@ -1,9 +1,8 @@
 //! The mapping between the Launchkey and the app: its events to `Action`s,
 //! and the app state to its LEDs.
 
-use std::time::Instant;
-
 use crate::actions;
+use crate::clock::Instant;
 use crate::ids::{ANCHOR_SIXTEENTH, WaveformId, WaveformSelector};
 use crate::launchkey;
 use crate::programs::{PROGRAMS_PER_BANK, Program, ProgramKind};

@@ -1,10 +1,7 @@
 use std::ops::Add;
 use std::time::Duration;
 
-#[cfg(test)]
-use mock_instant::thread_local::Instant;
-#[cfg(not(test))]
-use std::time::Instant;
+use crate::clock::Instant;
 
 /// A simple time series metric that stores values for a finite period of time
 /// and with a fixed set of time buckets.

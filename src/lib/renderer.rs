@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use sdl2::Sdl;
 use sdl2::pixels::Color;
@@ -13,6 +13,7 @@ use realfft::RealFftPlanner;
 use realfft::num_complex::{Complex, ComplexFloat};
 
 use crate::actions::{AppState, Mode};
+use crate::clock::Instant;
 use crate::ids::{ANCHOR_SIXTEENTH, WaveformId, WaveformSelector};
 use crate::launchkey;
 use crate::messages::{Message, Severity};

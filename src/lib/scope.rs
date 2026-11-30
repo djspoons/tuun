@@ -2,8 +2,9 @@
 //! and the per-column ranges of the output for Scan.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::clock::Instant;
 use crate::ids::WaveformId;
 use crate::tracker;
 
@@ -354,6 +355,7 @@ impl Scope {
 #[cfg(test)]
 mod tests {
     use crate::tracker::{SampleProducer, Status, sample_rings};
+    use mock_instant::thread_local::MockClock;
 
     use super::*;
 
@@ -507,6 +509,7 @@ mod tests {
 
     #[test]
     fn scan_columns_show_the_head_and_the_passes_around_it() {
+        MockClock::set_time(Duration::from_secs(60));
         let (mut producer, mut scope) = test_scope();
         let origin = Instant::now();
 
