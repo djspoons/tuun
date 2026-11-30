@@ -958,12 +958,12 @@ mod tests {
         (runner, command_receiver, job_receiver)
     }
 
-    /// The source of one waveform program, `tone`, in slot A:1.
-    const TONE_SOURCE: &str = "#{level_db=0}\ntone = noise | fin(time - 1);\n";
+    /// Valid source with one audible waveform program, `audible`, in slot A:1.
+    const AUDIBLE_SOURCE: &str = "#{level_db=0}\naudible = noise | fin(time - 1);\n";
 
-    /// Returns a state with `TONE_SOURCE`'s program, not yet evaluated.
-    fn state_with_tone_source() -> AppState {
-        AppState::from_source(TONE_SOURCE.to_string(), std::path::PathBuf::new())
+    /// Returns a state with `AUDIBLE_SOURCE`'s program, not yet evaluated.
+    fn state_with_audible_source() -> AppState {
+        AppState::from_source(AUDIBLE_SOURCE.to_string(), std::path::PathBuf::new())
             .expect("test source should parse")
     }
 
@@ -979,20 +979,20 @@ mod tests {
             .collect()
     }
 
-    /// Loads `TONE_SOURCE` as at startup, then dispatches `action` while the
+    /// Loads `AUDIBLE_SOURCE` as at startup, then dispatches `action` while the
     /// tracker reports `status`. Returns the commands the dispatch sent to the
     /// tracker and the text of the `ShowMessage` effects it ran.
-    fn dispatch_to_tone(
+    fn dispatch_with_audible_source(
         status: &tracker::Status<WaveformId>,
         action: actions::Action,
     ) -> (Vec<tracker::Command<WaveformId, MarkId>>, Vec<String>) {
         let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = state_with_tone_source();
+        let mut state = state_with_audible_source();
         let mut world = World {
             launchkey: None,
             status,
         };
-        runner.load(&mut state, TONE_SOURCE.to_string(), true, None);
+        runner.load(&mut state, AUDIBLE_SOURCE.to_string(), true, None);
         process_jobs(&mut runner, &mut state, &mut world, &job_receiver);
         command_receiver.try_iter().for_each(drop);
         take_shown(&mut runner);
@@ -1015,7 +1015,7 @@ mod tests {
         status.start_times.push((WaveformId::Program(0), queued));
 
         let (commands, shown) =
-            dispatch_to_tone(&status, actions::Action::ToggleProgramPendingPlayback(0));
+            dispatch_with_audible_source(&status, actions::Action::ToggleProgramPendingPlayback(0));
         assert!(
             matches!(
                 &commands[..],
@@ -1033,7 +1033,7 @@ mod tests {
 
         MockClock::advance(Duration::from_secs(2));
         let (commands, shown) =
-            dispatch_to_tone(&status, actions::Action::ToggleProgramPlayback(0));
+            dispatch_with_audible_source(&status, actions::Action::ToggleProgramPlayback(0));
         assert!(
             matches!(
                 &commands[..],
@@ -1056,8 +1056,10 @@ mod tests {
             "playing: {shown:?}"
         );
 
-        let (commands, _) =
-            dispatch_to_tone(&empty_status(), actions::Action::ToggleProgramPlayback(0));
+        let (commands, _) = dispatch_with_audible_source(
+            &empty_status(),
+            actions::Action::ToggleProgramPlayback(0),
+        );
         assert!(
             matches!(
                 &commands[..],
@@ -1118,7 +1120,7 @@ mod tests {
     #[test]
     fn leaving_edit_mode_applies_when_the_reply_arrives() {
         let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = state_with_tone_source();
+        let mut state = state_with_audible_source();
         state.mode = actions::Mode::Edit {
             cursor_position: 0,
             errors: vec![],
@@ -1154,7 +1156,7 @@ mod tests {
     #[test]
     fn a_failed_evaluation_reports_into_edit_mode() {
         let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = state_with_tone_source();
+        let mut state = state_with_audible_source();
         state
             .programs
             .program_mut(0)
@@ -1197,7 +1199,7 @@ mod tests {
     #[test]
     fn success_effects_wait_for_the_result() {
         let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = state_with_tone_source();
+        let mut state = state_with_audible_source();
         let status = empty_status();
         let mut world = World {
             launchkey: None,
@@ -1446,7 +1448,7 @@ mod tests {
     #[test]
     fn a_result_for_replaced_text_is_dropped() {
         let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = state_with_tone_source();
+        let mut state = state_with_audible_source();
         state.messages.post(Severity::Info, "before");
         let status = empty_status();
         let mut world = World {
@@ -1482,7 +1484,7 @@ mod tests {
     #[test]
     fn the_last_result_plays_until_the_next_is_recorded() {
         let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = state_with_tone_source();
+        let mut state = state_with_audible_source();
         let status = empty_status();
         let mut world = World {
             launchkey: None,
@@ -1531,7 +1533,7 @@ mod tests {
     #[test]
     fn an_older_result_applies_while_a_newer_job_is_pending() {
         let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = state_with_tone_source();
+        let mut state = state_with_audible_source();
         let status = empty_status();
         let mut world = World {
             launchkey: None,
