@@ -5,11 +5,11 @@
 //! stays pure and easy to test.
 
 use std::sync::mpsc;
-use std::time::Instant;
 
 use std::collections::HashMap;
 
 use crate::actions::{self, AppState, Effect, PendingJob};
+use crate::clock::Instant;
 use crate::diagnostics;
 use crate::environment;
 use crate::expr;
@@ -69,6 +69,9 @@ pub struct EffectRunner {
     /// Where `Effect::EvaluateProgram` sends its jobs; their replies come back
     /// through [`EffectRunner::finish`].
     jobs: mpsc::Sender<processing::Job>,
+    /// Every effect run so far, oldest first, for tests to check.
+    #[cfg(test)]
+    ran: Vec<Effect>,
 }
 
 impl EffectRunner {
@@ -83,6 +86,8 @@ impl EffectRunner {
             environment,
             slider_sender,
             jobs,
+            #[cfg(test)]
+            ran: Vec::new(),
         }
     }
 
@@ -337,6 +342,8 @@ impl EffectRunner {
     }
 
     fn run_one(&mut self, state: &mut AppState, world: &mut World, effect: Effect) {
+        #[cfg(test)]
+        self.ran.push(effect.clone());
         match effect {
             Effect::PlayProgram {
                 program_index,
@@ -770,7 +777,9 @@ fn sync_encoders(state: &AppState, launchkey: &mut launchkey::Launchkey) {
 
 #[cfg(test)]
 mod tests {
+    use mock_instant::thread_local::MockClock;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use crate::ids::ANCHOR_SIXTEENTH;
     use crate::tracker::Select;
@@ -949,13 +958,161 @@ mod tests {
         (runner, command_receiver, job_receiver)
     }
 
-    /// Returns a state with one waveform program, `tone`, in slot A:1.
-    fn tone_state() -> AppState {
-        AppState::from_source(
-            "#{level_db=0}\ntone = 1 | fin(time - 1);\n".to_string(),
+    /// Valid source with one audible waveform program, `audible`, in slot A:1.
+    const AUDIBLE_SOURCE: &str = "#{level_db=0}\naudible = noise | fin(time - 1);\n";
+
+    /// Returns a state with `AUDIBLE_SOURCE`'s program, not yet evaluated.
+    fn state_with_audible_source() -> AppState {
+        AppState::from_source(AUDIBLE_SOURCE.to_string(), std::path::PathBuf::new())
+            .expect("test source should parse")
+    }
+
+    /// Returns the text of each `ShowMessage` effect `runner` has run since
+    /// the last call, oldest first, and forgets the effects it has run.
+    fn take_shown(runner: &mut EffectRunner) -> Vec<String> {
+        std::mem::take(&mut runner.ran)
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::ShowMessage(_, text) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Loads `AUDIBLE_SOURCE` as at startup, then dispatches `action` while the
+    /// tracker reports `status`. Returns the commands the dispatch sent to the
+    /// tracker and the text of the `ShowMessage` effects it ran.
+    fn dispatch_with_audible_source(
+        status: &tracker::Status<WaveformId>,
+        action: actions::Action,
+    ) -> (Vec<tracker::Command<WaveformId, MarkId>>, Vec<String>) {
+        let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
+        let mut state = state_with_audible_source();
+        let mut world = World {
+            launchkey: None,
+            status,
+        };
+        runner.load(&mut state, AUDIBLE_SOURCE.to_string(), true, None);
+        process_jobs(&mut runner, &mut state, &mut world, &job_receiver);
+        command_receiver.try_iter().for_each(drop);
+        take_shown(&mut runner);
+
+        runner.dispatch(&mut state, &mut world, vec![action]);
+        (
+            command_receiver.try_iter().collect(),
+            take_shown(&mut runner),
+        )
+    }
+
+    /// Toggling a program's pending playback removes it from its queued start
+    /// on; toggling its playback stops it once that start has passed, and
+    /// plays it at once when nothing of it is on the tracker.
+    #[test]
+    fn toggling_playback_acts_on_what_plays_at_the_time() {
+        MockClock::set_time(Duration::from_secs(60));
+        let queued = Instant::now() + Duration::from_secs(1);
+        let mut status = empty_status();
+        status.start_times.push((WaveformId::Program(0), queued));
+
+        let (commands, shown) =
+            dispatch_with_audible_source(&status, actions::Action::ToggleProgramPendingPlayback(0));
+        assert!(
+            matches!(
+                &commands[..],
+                [tracker::Command::RemovePending {
+                    selector: WaveformSelector::ProgramVoices(0),
+                    after: Some(after),
+                }] if *after == queued
+            ),
+            "queued: expected a RemovePending from the queued start"
+        );
+        assert!(
+            shown.iter().any(|m| m.contains("Removed pending")),
+            "queued: {shown:?}"
+        );
+
+        MockClock::advance(Duration::from_secs(2));
+        let (commands, shown) =
+            dispatch_with_audible_source(&status, actions::Action::ToggleProgramPlayback(0));
+        assert!(
+            matches!(
+                &commands[..],
+                [
+                    tracker::Command::Modify {
+                        selector: WaveformSelector::ProgramVoices(0),
+                        mark_id: MarkId::Terminator,
+                        ..
+                    },
+                    tracker::Command::RemovePending {
+                        selector: WaveformSelector::ProgramVoices(0),
+                        after: None,
+                    },
+                ]
+            ),
+            "playing: expected a stop ramp and an unbounded RemovePending"
+        );
+        assert!(
+            shown.iter().any(|m| m.contains("Stopped")),
+            "playing: {shown:?}"
+        );
+
+        let (commands, _) = dispatch_with_audible_source(
+            &empty_status(),
+            actions::Action::ToggleProgramPlayback(0),
+        );
+        assert!(
+            matches!(
+                &commands[..],
+                [tracker::Command::Play {
+                    id: WaveformId::Program(0),
+                    start,
+                    repeat_every: None,
+                    ..
+                }] if *start == tracker::Start::NOW
+            ),
+            "idle: expected one immediate, unrepeated Play"
+        );
+    }
+
+    /// Selecting another program makes it active and pushes its encoder
+    /// values to the controller; selecting the active program again leaves
+    /// the controller alone.
+    #[test]
+    fn selecting_another_program_syncs_the_controller() {
+        let (mut runner, _command_receiver, _job_receiver) = runner_with_jobs();
+        let mut state = AppState::from_source(
+            "#{level_db=0}\none = 1 | fin(time - 1);\n\
+             #{level_db=0}\ntwo = 2 | fin(time - 1);\n"
+                .to_string(),
             std::path::PathBuf::new(),
         )
-        .expect("test source should parse")
+        .expect("test source should parse");
+        let status = empty_status();
+        let mut world = World {
+            launchkey: None,
+            status: &status,
+        };
+        let synced = |runner: &mut EffectRunner| {
+            std::mem::take(&mut runner.ran)
+                .iter()
+                .any(|effect| matches!(effect, Effect::SyncEncoders))
+        };
+
+        runner.dispatch(
+            &mut state,
+            &mut world,
+            vec![actions::Action::SelectProgram(1)],
+        );
+        assert_eq!(state.active_program_index, 1);
+        assert!(synced(&mut runner), "selecting another program should sync");
+
+        runner.dispatch(
+            &mut state,
+            &mut world,
+            vec![actions::Action::SelectProgram(1)],
+        );
+        assert_eq!(state.active_program_index, 1);
+        assert!(!synced(&mut runner), "reselecting should not sync");
     }
 
     /// Leaving Edit mode waits in Edit mode for the result, then applies it
@@ -963,7 +1120,7 @@ mod tests {
     #[test]
     fn leaving_edit_mode_applies_when_the_reply_arrives() {
         let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = tone_state();
+        let mut state = state_with_audible_source();
         state.mode = actions::Mode::Edit {
             cursor_position: 0,
             errors: vec![],
@@ -999,7 +1156,7 @@ mod tests {
     #[test]
     fn a_failed_evaluation_reports_into_edit_mode() {
         let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = tone_state();
+        let mut state = state_with_audible_source();
         state
             .programs
             .program_mut(0)
@@ -1042,7 +1199,7 @@ mod tests {
     #[test]
     fn success_effects_wait_for_the_result() {
         let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = tone_state();
+        let mut state = state_with_audible_source();
         let status = empty_status();
         let mut world = World {
             launchkey: None,
@@ -1291,7 +1448,7 @@ mod tests {
     #[test]
     fn a_result_for_replaced_text_is_dropped() {
         let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = tone_state();
+        let mut state = state_with_audible_source();
         state.messages.post(Severity::Info, "before");
         let status = empty_status();
         let mut world = World {
@@ -1327,7 +1484,7 @@ mod tests {
     #[test]
     fn the_last_result_plays_until_the_next_is_recorded() {
         let (mut runner, command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = tone_state();
+        let mut state = state_with_audible_source();
         let status = empty_status();
         let mut world = World {
             launchkey: None,
@@ -1376,7 +1533,7 @@ mod tests {
     #[test]
     fn an_older_result_applies_while_a_newer_job_is_pending() {
         let (mut runner, _command_receiver, job_receiver) = runner_with_jobs();
-        let mut state = tone_state();
+        let mut state = state_with_audible_source();
         let status = empty_status();
         let mut world = World {
             launchkey: None,
@@ -1951,6 +2108,7 @@ mod tests {
     /// repeating per the given measures, and leaves the message alone.
     #[test]
     fn a_play_at_an_instant_goes_to_the_tracker_silently() {
+        MockClock::set_time(Duration::from_secs(60));
         let (command_sender, command_receiver) = mpsc::channel();
         let (slider_sender, _slider_receiver) = mpsc::channel();
         let player = player::Player::new(60, 4, command_sender);

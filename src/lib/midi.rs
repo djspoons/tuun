@@ -1,13 +1,13 @@
 //! MIDI ports on the host, through midir, and the MIDI keyboards that play keys.
 
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
 
 use midir::{MidiIO, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use midly::live;
 use thiserror::Error;
 
 use crate::actions::Action;
+use crate::clock::Instant;
 
 pub use midir::Ignore;
 
