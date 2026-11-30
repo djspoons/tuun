@@ -478,6 +478,8 @@ impl EffectRunner {
                 if let Err(message) = state.programs.splice(program_index) {
                     state.messages.post(Severity::Error, message);
                 }
+                // Saving can drop whitespace and semicolons from the text.
+                state.fit_edit_cursor();
             }
 
             Effect::MoveProgram {
@@ -606,7 +608,11 @@ impl EffectRunner {
                     .send(SliderEvent::UpdateSlider { mark, value });
             }
 
-            Effect::SetMode(mode) => state.mode = mode,
+            Effect::SetMode(mode) => {
+                state.mode = mode;
+                // The mode may hold a cursor for text that has since changed.
+                state.fit_edit_cursor();
+            }
             Effect::ShowMessage(severity, text) => {
                 state.messages.post(severity, text);
             }
