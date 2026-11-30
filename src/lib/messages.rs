@@ -2,8 +2,9 @@
 //! posted message, queued for echoing to the terminal.
 
 use std::mem;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::clock::Instant;
 use crate::diagnostics::{self, Diagnostic};
 
 /// How long an `Info` message stays on the status line.

@@ -1,4 +1,5 @@
 pub mod builtins;
+pub mod clock;
 pub mod eval;
 pub mod expr;
 pub mod generator;

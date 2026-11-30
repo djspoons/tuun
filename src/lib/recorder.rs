@@ -13,7 +13,9 @@
 //! the phrase; a key still held when the window closes is released at the end
 //! boundary.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::Instant;
 
 /// The boundary margin in beats: half a sixteenth.
 ///

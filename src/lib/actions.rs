@@ -7,8 +7,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
 
+use crate::clock::Instant;
 use crate::diagnostics::{Diagnostic, Source};
 use crate::environment;
 use crate::expr;
@@ -593,7 +593,7 @@ pub enum Action {
 
 /// Side effects to perform after the reducer runs. The runner translates
 /// these into MPSC sends, MIDI controller updates, etc.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Effect {
     // --- tracker commands ---
     /// Send a Play command for the program at `program_index`, starting where
@@ -2753,6 +2753,7 @@ fn apply_level_db(state: &mut AppState, program_index: usize, level_db: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mock_instant::thread_local::MockClock;
     use std::time::Duration;
 
     use crate::slider;
@@ -3884,6 +3885,7 @@ _ = saw(220);";
 
     #[test]
     fn toggle_program_playback_stops_when_active() {
+        MockClock::set_time(Duration::from_secs(60));
         let mut state = test_state();
         let now = Instant::now();
         let status = status_with_start(now - Duration::from_secs(1));
@@ -3899,6 +3901,7 @@ _ = saw(220);";
     /// play, once, without stopping the one already sounding.
     #[test]
     fn play_program_now_layers_when_already_active() {
+        MockClock::set_time(Duration::from_secs(60));
         let mut state = looping_state();
         let now = Instant::now();
         let status = status_with_start(now - Duration::from_secs(1));
@@ -4085,6 +4088,7 @@ _ = saw(220);";
 
     #[test]
     fn stop_and_remove_pending_persist_source() {
+        MockClock::set_time(Duration::from_secs(60));
         let mut state = test_state();
         let now = Instant::now();
         // A mark starting in the past is active: StopProgram applies.
@@ -4269,6 +4273,7 @@ _ = saw(220);";
 
     #[test]
     fn undo_and_redo_while_playing_sync_the_playing_steps() {
+        MockClock::set_time(Duration::from_secs(60));
         let mut state = sequencer_state();
         let now = Instant::now();
         let status = status_with_anchor(now - Duration::from_secs(1));
@@ -4324,6 +4329,7 @@ _ = saw(220);";
 
     #[test]
     fn toggle_on_while_playing_emits_play_sequencer_step() {
+        MockClock::set_time(Duration::from_secs(60));
         let mut state = sequencer_state();
         let now = Instant::now();
         let status = status_with_anchor(now - Duration::from_secs(1));
@@ -4348,6 +4354,7 @@ _ = saw(220);";
 
     #[test]
     fn toggle_off_while_playing_emits_remove_pending_step() {
+        MockClock::set_time(Duration::from_secs(60));
         let mut state = sequencer_state();
         let now = Instant::now();
         let status = status_with_anchor(now - Duration::from_secs(1));
@@ -4456,6 +4463,7 @@ _ = saw(220);";
 
     #[test]
     fn transport_play_queues_a_playing_sequence_despite_its_pending_steps() {
+        MockClock::set_time(Duration::from_secs(60));
         let mut state = sequencer_state();
         let now = Instant::now();
         // A one-shot pass: its anchor started, and a later step waits.
@@ -4641,6 +4649,7 @@ _ = saw(220);";
 
     #[test]
     fn owned_program_can_stop_and_dequeue_while_editing() {
+        MockClock::set_time(Duration::from_secs(60));
         let mut state = editing_state();
         let now = Instant::now();
         let active = status_with_start(now - Duration::from_millis(100));
@@ -5584,6 +5593,7 @@ _ = saw(220);";
 
     #[test]
     fn setting_the_loop_of_a_playing_program_waits_for_its_next_launch() {
+        MockClock::set_time(Duration::from_secs(60));
         let mut state = annotation_state("#{level_db=0}\nkick = 1;", 0);
         let now = Instant::now();
         for start in [now - Duration::from_secs(1), now + Duration::from_secs(1)] {

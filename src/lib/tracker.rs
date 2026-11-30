@@ -5,11 +5,12 @@ use std::fmt::Debug;
 use std::io::BufWriter;
 use std::path;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 extern crate sdl2;
 use sdl2::audio;
 
+use crate::clock::Instant;
 use crate::generator;
 use crate::waveform;
 
@@ -767,6 +768,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use mock_instant::thread_local::MockClock;
     use sdl2::audio::AudioCallback;
 
     use crate::ids::{MarkId, WaveformId, WaveformSelector};
@@ -1119,6 +1121,7 @@ mod tests {
 
     #[test]
     fn status_selector_queries_distinguish_active_and_pending() {
+        MockClock::set_time(Duration::from_secs(60));
         let now = Instant::now();
         let later = now + Duration::from_secs(1);
         let status = Status::<WaveformId> {
@@ -1259,6 +1262,7 @@ mod tests {
 
     #[test]
     fn alternating_repeats_cover_buffer_start_when_the_audio_clock_runs_fast() {
+        MockClock::set_time(Duration::from_secs(60));
         let (mut tracker, sender, status_receiver, _samples) = test_tracker();
         let length = Duration::from_millis(100);
         play_alternating_beats(&sender, length);
@@ -1277,6 +1281,7 @@ mod tests {
 
     #[test]
     fn alternating_repeats_cover_buffer_start_when_the_audio_clock_runs_slow() {
+        MockClock::set_time(Duration::from_secs(60));
         let (mut tracker, sender, status_receiver, _samples) = test_tracker();
         let length = Duration::from_millis(50);
         play_alternating_beats(&sender, length);
@@ -1289,7 +1294,7 @@ mod tests {
         let mut buffer_starts = Vec::new();
         for _ in 0..callbacks {
             tracker.callback(&mut out);
-            std::thread::sleep(Duration::from_millis(11));
+            MockClock::advance(Duration::from_millis(11));
             let status = status_receiver.try_recv().unwrap();
             even_covered |= even_beat_covers_buffer_start(&status, length);
             buffer_starts.push(status.buffer_start);
