@@ -29,6 +29,7 @@ Never put the user’s email or name in network requests (headers, URLs, payload
 ## Build & Test Verification
 - After any Rust code changes, run `cargo build`, `cargo build --benches`, `cargo test`, `cargo fmt`, and `cargo clippy` before declaring work complete. Also run `cargo test --no-default-features --features wasm --lib wasm::` so that wasm tests are checked. (Benches are not compiled by `cargo build` or `cargo test`, so they break silently without the `--benches` check.)
 - For Jekyll/Ruby changes, run `bundle exec jekyll build` to verify clean build.
+- A change to Launchkey handling needs manual testing against the hardware; say so when presenting the change.
 
 ## Primary Stack
 - Main language: Rust (use idiomatic patterns, prefer `Result` over panics, run `cargo fmt` and `cargo clippy` after each change).
@@ -41,6 +42,7 @@ Before writing, rewriting, merging, moving or deleting a test, read [agents/test
 - A test checks behavior through the most stable test interface that can observe it: Tuun source text and `Waveform` values over `pub` functions and internal types.
 - A test may use a test utility (the parser, `Display`) from any module. A unit test replaces behavioral dependencies (the prelude, `lib/`, particular built-ins) with stand-ins named for their role, not copies of production definitions. Integration tests, such as the soundness fuzzer and the std-library checks, may use the real built-ins, prelude and std, and are expected to change when the language changes.
 - Tuun source embedded in Rust needs a test that evaluates it in its real scope.
+- UI behavior is tested through the dispatch cycle (actions dispatched into an `EffectRunner`), not through `Effect` values, except for `ShowMessage` and Launchkey effects.
 
 ### Code Aesthetics
 
