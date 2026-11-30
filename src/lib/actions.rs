@@ -290,6 +290,19 @@ impl AppState {
         &self.programs.programs()[self.active_program_index]
     }
 
+    /// Moves the Edit-mode cursor back inside the active program's text when
+    /// the text no longer reaches it: to the end of the text, or to the start
+    /// of the character it falls within. Does nothing outside Edit mode.
+    pub fn fit_edit_cursor(&mut self) {
+        let text = self.programs.programs()[self.active_program_index].text();
+        if let Mode::Edit {
+            cursor_position, ..
+        } = &mut self.mode
+        {
+            *cursor_position = text.floor_char_boundary(*cursor_position);
+        }
+    }
+
     /// Returns the loop shown for the active program while the Launchkey's Loop
     /// button is held: the value picked for it with the pads, or else its
     /// `loop_after_beats`. Returns `None` while Loop isn't held.
@@ -4837,6 +4850,61 @@ mod tests {
             "{}",
             state.active_program().text()
         );
+    }
+
+    /// Saving trims the text's trailing whitespace, so the cursor that ended it
+    /// would point past the end of the saved text.
+    #[test]
+    fn show_type_reads_the_saved_text_while_the_result_is_pending() {
+        let mut state = editing_state();
+        dispatch(&mut state, Action::MoveCursorToEnd);
+        dispatch(&mut state, Action::InsertText("  ".to_string()));
+        let status = empty_status();
+        let (mut runner, channels) = dispatch_unanswered(
+            &mut state,
+            &status,
+            PathBuf::new(),
+            Action::EvaluateAndLeaveEditMode {
+                mode_on_failure: Mode::Select,
+                play: None,
+            },
+        );
+        Cycle::take(&mut runner, &channels);
+        let cycle = dispatch_into(
+            &mut runner,
+            &channels,
+            &mut state,
+            &status,
+            Action::ShowType,
+        );
+        assert_eq!(cycle.shown().len(), 1, "{:?}", cycle.shown());
+    }
+
+    /// Saving drops the text's trailing whitespace and semicolons, so the
+    /// cursor that followed them would point past the end of the saved text.
+    #[test]
+    fn editing_resumes_on_the_saved_text_after_a_failed_evaluation() {
+        for (case, typed) in [("whitespace", " + nope  "), ("semicolons", " + nope;;")] {
+            let mut state = editing_state();
+            dispatch(&mut state, Action::MoveCursorToEnd);
+            dispatch(&mut state, Action::InsertText(typed.to_string()));
+            let mode_on_failure = state.mode.clone();
+            dispatch(
+                &mut state,
+                Action::EvaluateAndLeaveEditMode {
+                    mode_on_failure,
+                    play: None,
+                },
+            );
+            assert!(matches!(state.mode, Mode::Edit { .. }), "{case}");
+            dispatch(&mut state, Action::ShowType);
+            dispatch(&mut state, Action::InsertText("1".to_string()));
+            assert_eq!(
+                state.active_program().text(),
+                "1 | fin(time - 1) + nope1",
+                "{case}"
+            );
+        }
     }
 
     #[test]
