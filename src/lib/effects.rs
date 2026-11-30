@@ -25,6 +25,7 @@ use crate::tracker;
 
 /// Events for the slider worker thread, which coalesces them per audio
 /// quantum into tracker `Modify` ramps.
+#[derive(Debug)]
 pub enum SliderEvent {
     UpdateSlider {
         mark: MarkId,
@@ -1071,49 +1072,6 @@ mod tests {
         assert!(!synced(&mut runner), "reselecting should not sync");
     }
 
-    /// Leaving Edit mode waits in Edit mode for the result, then applies it
-    /// as an immediate evaluation would have.
-    #[test]
-    fn leaving_edit_mode_applies_when_the_reply_arrives() {
-        let (
-            mut runner,
-            Channels {
-                commands: _command_receiver,
-                jobs: job_receiver,
-                ..
-            },
-        ) = runner_with_jobs(90, std::path::PathBuf::new());
-        let mut state = state_with_audible_source();
-        state.mode = actions::Mode::Edit {
-            cursor_position: 0,
-            errors: vec![],
-            completion: None,
-        };
-        state.messages.post(Severity::Info, "before");
-        let status = empty_status();
-        let mut world = World {
-            launchkey: None,
-            status: &status,
-        };
-        runner.dispatch(
-            &mut state,
-            &mut world,
-            vec![actions::Action::EvaluateAndLeaveEditMode {
-                mode_on_failure: actions::Mode::Select,
-                play: None,
-            }],
-        );
-        assert!(matches!(state.mode, actions::Mode::Edit { .. }));
-        assert_eq!(current_message(&state), actions::PROCESSING_MESSAGE);
-        assert!(state.is_processing(0));
-
-        process_jobs(&mut runner, &mut state, &mut world, &job_receiver);
-        assert!(matches!(state.mode, actions::Mode::Select));
-        assert_eq!(current_message(&state), "before");
-        assert!(state.processing.is_empty());
-        assert!(state.programs.programs()[0].waveform().is_some());
-    }
-
     /// A failed evaluation hands its diagnostics to the Edit mode it
     /// returns to.
     #[test]
@@ -1599,150 +1557,6 @@ mod tests {
     }
 
     #[test]
-    fn reload_source_stops_all_and_swaps_programs() {
-        let (command_sender, command_receiver) = mpsc::channel();
-        let (slider_sender, slider_receiver) = mpsc::channel();
-        let player = player::Player::new(90, 4, command_sender);
-        let environment = environment::Environment::new(44100, 90, std::path::PathBuf::new());
-        let (job_sender, job_receiver) = mpsc::channel();
-        let mut runner = EffectRunner::new(player, environment, slider_sender, job_sender);
-
-        let path =
-            std::env::temp_dir().join(format!("tuun_reload_runner_{}.tuun", std::process::id()));
-        std::fs::write(&path, "#{level_db=0}\ntone = 1 | fin(time - 1);\n").unwrap();
-        let mut state =
-            AppState::from_source(std::fs::read_to_string(&path).unwrap(), path.clone())
-                .expect("test source should parse");
-        state.keys = Some(Keys {
-            id: 0,
-            instrument: programs::KeysInstrument {
-                function: expr::SourceExpr::float(0.0),
-                listings: slider::Listings::new(|_| None),
-            },
-            text: Arc::default(),
-            note_off_waveforms: HashMap::new(),
-        });
-
-        // The reload picks up an external rename, and a slider the old file did
-        // not have.
-        std::fs::write(
-            &path,
-            "#{level_db=0, sliders=[\"gain:0.25\"]}\n\
-             renamed = slider(\"gain\", 0.5) | fin(time - 1);\n",
-        )
-        .unwrap();
-        let status = empty_status();
-        let mut world = World {
-            launchkey: None,
-            status: &status,
-        };
-        runner.run_one(&mut state, &mut world, Effect::ReloadSource);
-        std::fs::remove_file(&path).ok();
-
-        // Nothing changes until the set is built.
-        assert!(command_receiver.try_recv().is_err());
-        assert!(state.keys.is_some());
-        assert_eq!(state.programs.display_name(0), "A:1 (tone)");
-        assert_eq!(current_message(&state), actions::PROCESSING_MESSAGE);
-        assert!(state.is_loading());
-
-        process_jobs(&mut runner, &mut state, &mut world, &job_receiver);
-        assert!(!state.is_loading());
-        let commands: Vec<_> = command_receiver.try_iter().collect();
-        assert!(
-            matches!(
-                commands[0],
-                tracker::Command::Modify {
-                    selector: WaveformSelector::AllVoices,
-                    mark_id: MarkId::Terminator,
-                    ..
-                }
-            ),
-            "expected a stop of all voices first"
-        );
-        assert!(matches!(
-            commands[1],
-            tracker::Command::RemovePending {
-                selector: WaveformSelector::AllVoices,
-                after: None,
-            }
-        ));
-        // The slot a baseline names may now hold a different binding, so
-        // the worker is re-seeded from the set that just loaded.
-        let Ok(SliderEvent::SetBaselines(baselines)) = slider_receiver.try_recv() else {
-            panic!("expected the reload to re-seed the slider baselines");
-        };
-        assert_eq!(
-            baselines,
-            HashMap::from([(slider_mark(0, "gain"), 0.25)]),
-            "baselines must come from the set that just loaded"
-        );
-        assert!(state.keys.is_none());
-        assert_eq!(state.programs.display_name(0), "A:1 (renamed)");
-        // The sweep evaluated the reloaded program.
-        assert!(state.programs.programs()[0].waveform().is_some());
-        assert!(
-            current_message(&state).starts_with("Reloaded"),
-            "got: {}",
-            current_message(&state)
-        );
-    }
-
-    #[test]
-    fn move_program_writes_the_file_and_reloads_with_the_selection() {
-        let (command_sender, _command_receiver) = mpsc::channel();
-        let (slider_sender, _slider_receiver) = mpsc::channel();
-        let player = player::Player::new(90, 4, command_sender);
-        let environment = environment::Environment::new(44100, 90, std::path::PathBuf::new());
-        let (job_sender, job_receiver) = mpsc::channel();
-        let mut runner = EffectRunner::new(player, environment, slider_sender, job_sender);
-
-        let path =
-            std::env::temp_dir().join(format!("tuun_move_runner_{}.tuun", std::process::id()));
-        std::fs::write(
-            &path,
-            "#{level_db=0}\na = 1;\n#{skip_slots=1, level_db=0}\nb = 2;\n#{level_db=0}\nc = 3;\n",
-        )
-        .unwrap();
-        let mut state =
-            AppState::from_source(std::fs::read_to_string(&path).unwrap(), path.clone())
-                .expect("test source should parse");
-        state.active_program_index = 2;
-        state.mode = actions::Mode::Keys;
-        let status = empty_status();
-        let mut world = World {
-            launchkey: None,
-            status: &status,
-        };
-        runner.run_one(
-            &mut state,
-            &mut world,
-            Effect::MoveProgram {
-                program_index: 2,
-                skip_slots: 0,
-                select: 1,
-            },
-        );
-        let written = std::fs::read_to_string(&path).unwrap();
-        std::fs::remove_file(&path).ok();
-        assert_eq!(
-            written,
-            "#{level_db=0}\na = 1;\n#{level_db=0}\nb = 2;\n#{level_db=0}\nc = 3;\n"
-        );
-        assert!(state.is_loading());
-        // The selection waits for the moved set.
-        assert_eq!(state.active_program_index, 2);
-        process_jobs(&mut runner, &mut state, &mut world, &job_receiver);
-        // `b` and the program after it both moved up, and the selection
-        // followed `b`.
-        assert_eq!(state.active_program_index, 1);
-        assert_eq!(state.programs.display_name(1), "A:2 (b)");
-        assert_eq!(state.programs.display_name(2), "A:3 (c)");
-        // The reload uninstalled the keys instrument Keys mode would play.
-        assert!(matches!(state.mode, actions::Mode::Select));
-    }
-
-    #[test]
     fn print_evaluated_program_applies_a_keys_instrument() {
         let (command_sender, _command_receiver) = mpsc::channel();
         let (slider_sender, _slider_receiver) = mpsc::channel();
@@ -2146,60 +1960,6 @@ mod tests {
             format!("{}", slider::make_ramp(key.clone(), 0.8, 0.5, 0.02))
         );
         assert_eq!(last_slider_values.get(&key), Some(&0.5));
-    }
-
-    /// A play from an instant goes straight to the tracker with that start,
-    /// repeating per the given measures, and leaves the message alone.
-    #[test]
-    fn a_play_at_an_instant_goes_to_the_tracker_silently() {
-        MockClock::set_time(Duration::from_secs(60));
-        let (command_sender, command_receiver) = mpsc::channel();
-        let (slider_sender, _slider_receiver) = mpsc::channel();
-        let player = player::Player::new(60, 4, command_sender);
-        let environment = environment::Environment::new(44100, 60, std::path::PathBuf::new());
-        let (job_sender, job_receiver) = mpsc::channel();
-        let mut runner = EffectRunner::new(player, environment, slider_sender, job_sender);
-        let mut state = AppState::from_source(
-            "#{level_db=0}\n_ = 1 | fin(time - 1);\n".to_string(),
-            std::path::PathBuf::new(),
-        )
-        .expect("test source should parse");
-        state
-            .messages
-            .post(Severity::Info, "Recorded 1 note into A:1");
-        let status = empty_status();
-        let mut world = World {
-            launchkey: None,
-            status: &status,
-        };
-        let at = Instant::now() - std::time::Duration::from_millis(50);
-        runner.run_one(
-            &mut state,
-            &mut world,
-            Effect::EvaluateProgram {
-                program_index: 0,
-                on_success: vec![Effect::PlayProgram {
-                    program_index: 0,
-                    start: player::Start::At(at),
-                    loop_after_beats: Some(4),
-                }],
-                on_failure: vec![],
-            },
-        );
-        process_jobs(&mut runner, &mut state, &mut world, &job_receiver);
-
-        let Ok(tracker::Command::Play {
-            id: WaveformId::Program(0),
-            start,
-            repeat_every,
-            ..
-        }) = command_receiver.try_recv()
-        else {
-            panic!("expected a Play");
-        };
-        assert_eq!(start, tracker::Start::At(at));
-        assert_eq!(repeat_every, Some(std::time::Duration::from_secs(4)));
-        assert_eq!(current_message(&state), "Recorded 1 note into A:1");
     }
 
     /// A slider owned by one binding reaches a voice of another program: the

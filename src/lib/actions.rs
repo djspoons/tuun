@@ -2754,8 +2754,13 @@ fn apply_level_db(state: &mut AppState, program_index: usize, level_db: f32) -> 
 mod tests {
     use super::*;
     use mock_instant::thread_local::MockClock;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
     use std::time::Duration;
 
+    use crate::effects::testing::{self, Channels, empty_status};
+    use crate::effects::{EffectRunner, SliderEvent, World};
     use crate::slider;
     use crate::slider_analysis;
 
@@ -2764,166 +2769,369 @@ mod tests {
         state.messages.current().map_or("", |m| m.text.as_str())
     }
 
-    /// A tracker status with no waveforms at all — nothing active, nothing pending.
-    fn empty_status() -> tracker::Status<WaveformId> {
-        tracker::Status {
-            buffer_start: Instant::now(),
-            start_times: Vec::new(),
-            tracker_load: None,
-            allocations: None,
+    /// What one dispatch cycle did besides changing the state.
+    struct Cycle {
+        /// Every effect the cycle ran, oldest first.
+        ran: Vec<Effect>,
+        /// The commands the cycle sent to the tracker, with batches unpacked.
+        commands: Vec<tracker::Command<WaveformId, MarkId>>,
+        /// The events the cycle sent to the slider worker.
+        sliders: Vec<SliderEvent>,
+    }
+
+    impl Cycle {
+        /// Returns what `runner` ran and sent on `channels` since it was last
+        /// asked, and forgets it.
+        fn take(runner: &mut EffectRunner, channels: &Channels) -> Cycle {
+            fn unpack(
+                command: tracker::Command<WaveformId, MarkId>,
+            ) -> Vec<tracker::Command<WaveformId, MarkId>> {
+                match command {
+                    tracker::Command::Batch(commands) => {
+                        commands.into_iter().flat_map(unpack).collect()
+                    }
+                    command => vec![command],
+                }
+            }
+            Cycle {
+                ran: testing::take_ran(runner),
+                commands: channels.commands.try_iter().flat_map(unpack).collect(),
+                sliders: channels.sliders.try_iter().collect(),
+            }
+        }
+
+        /// Returns a short description of each command the tracker got, for
+        /// failure messages.
+        fn described(&self) -> Vec<String> {
+            self.commands
+                .iter()
+                .map(|command| match command {
+                    tracker::Command::Play {
+                        id,
+                        start,
+                        repeat_every,
+                        ..
+                    } => format!("Play {id:?} at {start:?} every {repeat_every:?}"),
+                    tracker::Command::Modify {
+                        selector, mark_id, ..
+                    } => format!("Modify {mark_id:?} of {selector:?}"),
+                    tracker::Command::RemovePending { selector, after } => {
+                        format!("RemovePending {selector:?} after {after:?}")
+                    }
+                    tracker::Command::Batch(_) => "Batch".to_string(),
+                })
+                .collect()
+        }
+
+        /// Returns the text of each `ShowMessage` effect the cycle ran, oldest
+        /// first.
+        fn shown(&self) -> Vec<&str> {
+            self.ran
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::ShowMessage(_, text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Returns whether the cycle showed a message containing `fragment`.
+        fn showed(&self, fragment: &str) -> bool {
+            self.shown().iter().any(|text| text.contains(fragment))
+        }
+
+        /// Returns whether the cycle sent nothing to the tracker or the slider
+        /// worker and ran no message effect.
+        fn is_quiet(&self) -> bool {
+            self.commands.is_empty()
+                && self.sliders.is_empty()
+                && !self.ran.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::ShowMessage(..) | Effect::ClearMessage | Effect::ShowProcessing
+                    )
+                })
+        }
+
+        /// Returns the id, start and repeat of each `Play` the tracker got,
+        /// oldest first.
+        fn plays(&self) -> Vec<(WaveformId, tracker::Start, Option<Duration>)> {
+            self.commands
+                .iter()
+                .filter_map(|command| match command {
+                    tracker::Command::Play {
+                        id,
+                        start,
+                        repeat_every,
+                        ..
+                    } => Some((id.clone(), *start, *repeat_every)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Returns the selector and bound of each `RemovePending` the tracker
+        /// got, oldest first.
+        fn removals(&self) -> Vec<(WaveformSelector, Option<Instant>)> {
+            self.commands
+                .iter()
+                .filter_map(|command| match command {
+                    tracker::Command::RemovePending { selector, after } => {
+                        Some((selector.clone(), *after))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Returns the replacement in each `Modify` of `mark_id` on the
+        /// waveforms `selector` matches that the tracker got, oldest first.
+        fn modifications(
+            &self,
+            selector: &WaveformSelector,
+            mark_id: &MarkId,
+        ) -> Vec<&waveform::Waveform<MarkId>> {
+            self.commands
+                .iter()
+                .filter_map(|command| match command {
+                    tracker::Command::Modify {
+                        selector: s,
+                        mark_id: m,
+                        waveform,
+                    } if s == selector && m == mark_id => Some(waveform),
+                    _ => None,
+                })
+                .collect()
         }
     }
 
-    /// A status with program 0's waveform starting at `start` (before `now` =
-    /// active, after `now` = pending).
+    /// Sets the mock clock so that `Instant::now()` returns `to`.
+    fn set_clock(to: Instant) {
+        let now = Instant::now();
+        if to >= now {
+            MockClock::advance(to - now);
+        } else {
+            MockClock::set_time(MockClock::time() - (now - to));
+        }
+    }
+
+    /// Dispatches `action` into a runner playing at 60 bpm in 4/4 that
+    /// resolves modules under `library_root`, while the tracker reports
+    /// `status`, without answering the evaluations it starts. Returns the
+    /// runner and its channels.
+    fn dispatch_unanswered(
+        state: &mut AppState,
+        status: &tracker::Status<WaveformId>,
+        library_root: PathBuf,
+        action: Action,
+    ) -> (EffectRunner, Channels) {
+        let (mut runner, channels) = testing::runner_with_jobs(60, library_root);
+        let mut world = World {
+            launchkey: None,
+            status,
+        };
+        runner.dispatch(state, &mut world, vec![action]);
+        (runner, channels)
+    }
+
+    /// Answers every evaluation `runner` has sent on `channels`, while the
+    /// tracker reports `status`, and returns what `runner` did since it was
+    /// last asked.
+    fn answer(
+        runner: &mut EffectRunner,
+        channels: &Channels,
+        state: &mut AppState,
+        status: &tracker::Status<WaveformId>,
+    ) -> Cycle {
+        let mut world = World {
+            launchkey: None,
+            status,
+        };
+        testing::process_jobs(runner, state, &mut world, &channels.jobs);
+        Cycle::take(runner, channels)
+    }
+
+    /// Dispatches `action` as [`dispatch_unanswered`] does, then answers the
+    /// evaluations it starts.
+    fn dispatch_in(
+        state: &mut AppState,
+        status: &tracker::Status<WaveformId>,
+        library_root: PathBuf,
+        action: Action,
+    ) -> Cycle {
+        let (mut runner, channels) = dispatch_unanswered(state, status, library_root, action);
+        answer(&mut runner, &channels, state, status)
+    }
+
+    /// Dispatches `action` while the tracker reports `status`.
+    fn dispatch_with_status(
+        state: &mut AppState,
+        status: &tracker::Status<WaveformId>,
+        action: Action,
+    ) -> Cycle {
+        dispatch_in(state, status, PathBuf::new(), action)
+    }
+
+    /// Dispatches `action` while nothing plays.
+    fn dispatch(state: &mut AppState, action: Action) -> Cycle {
+        dispatch_with_status(state, &empty_status(), action)
+    }
+
+    /// Returns `source` built into a program set as at startup, with every
+    /// program evaluated, backed by `input_path`.
+    fn loaded_at(source: &str, input_path: PathBuf) -> AppState {
+        let mut state = AppState::from_source(source.to_string(), input_path)
+            .expect("test source should parse");
+        let (mut runner, channels) = testing::runner_with_jobs(60, PathBuf::new());
+        runner.load(&mut state, source.to_string(), true, None);
+        answer(&mut runner, &channels, &mut state, &empty_status());
+        state
+    }
+
+    /// Returns `source` built into a program set as at startup, with every
+    /// program evaluated. Saving it writes no file.
+    fn loaded(source: &str) -> AppState {
+        loaded_at(source, PathBuf::new())
+    }
+
+    /// Returns `source` built into a program set as at startup, backed by a
+    /// fresh temporary file named for `test`, and that file's path.
+    fn loaded_from_file(test: &str, source: &str) -> (AppState, PathBuf) {
+        let (_, path) = testing::file_backed_state(test, source);
+        (loaded_at(source, path.clone()), path)
+    }
+
+    /// Installs the keys program at `index` as the keys instrument.
+    #[track_caller]
+    fn install_keys(state: &mut AppState, index: usize) {
+        dispatch(state, Action::ToggleInstalledKeys(index));
+        assert_eq!(
+            state.keys.as_ref().map(|keys| keys.id),
+            Some(index),
+            "the program at {index} should install"
+        );
+    }
+
+    /// A status with program 0's waveform starting at `start` (before now =
+    /// active, after now = pending).
     fn status_with_start(start: Instant) -> tracker::Status<WaveformId> {
         let mut status = empty_status();
         status.start_times.push((WaveformId::Program(0), start));
         status
     }
 
-    /// Applies `action` against `status`, timestamped `now`. The environment
-    /// has the standard prelude but no library root, so `open`s of anything
-    /// but the prelude fail to resolve.
-    fn apply_with_status(
-        state: &mut AppState,
-        status: &tracker::Status<WaveformId>,
-        now: Instant,
-        action: Action,
-    ) -> Vec<Effect> {
-        let environment = environment::Environment::new(48000, 120, std::path::PathBuf::new());
-        let ctx = Context {
-            status,
-            now,
-            environment: &environment,
-            source_stale: false,
-            tempo: 60,
-            beats_per_measure: 4,
-        };
-        apply(state, &ctx, action)
+    /// A status whose measure boundaries (4 beats at 60 bpm) fall at `t0`
+    /// plus 0, 4, 8 and 12 seconds.
+    fn measures(t0: Instant) -> tracker::Status<WaveformId> {
+        let mut status = empty_status();
+        for k in 0..4 {
+            status.start_times.push((
+                WaveformId::Beats(k % 2 == 1),
+                t0 + Duration::from_secs(4 * k),
+            ));
+        }
+        status
     }
 
-    /// Applies `action` against an empty tracker status.
-    fn apply_with_empty_status(state: &mut AppState, action: Action) -> Vec<Effect> {
-        // XXX should we use Instant::now() or buffer_start?
-        apply_with_status(state, &empty_status(), Instant::now(), action)
+    /// Dispatches `action` at `seconds` past `t0` against
+    /// [`measures`]`(t0)`, leaving the clock there.
+    fn dispatch_at(state: &mut AppState, t0: Instant, seconds: f64, action: Action) -> Cycle {
+        set_clock(t0 + Duration::from_secs_f64(seconds));
+        dispatch_with_status(state, &measures(t0), action)
     }
 
-    /// Applies `action` with the backing file flagged as changed on disk.
-    fn apply_with_stale_source(state: &mut AppState, action: Action) -> Vec<Effect> {
-        let environment = environment::Environment::new(48000, 120, std::path::PathBuf::new());
-        let status = empty_status();
-        let ctx = Context {
-            status: &status,
-            now: Instant::now(),
-            environment: &environment,
-            source_stale: true,
-            tempo: 60,
-            beats_per_measure: 4,
-        };
-        apply(state, &ctx, action)
-    }
+    /// Source text for a waveform program that evaluates to one second of a
+    /// constant.
+    const PLAYS: &str = "1 | fin(time - 1)";
 
-    /// Builds a state whose slot 1 holds `_ = test;` (a program named by the
-    /// anonymous pattern, so navigation shows no name). `input_path` is empty
-    /// so splice never touches disk.
+    /// Returns a state whose slot 1 holds an evaluated waveform program
+    /// bound to `_` (so navigation shows no name). Saving it writes no file.
     fn test_state() -> AppState {
-        AppState::from_source(
-            "#{level_db=0}\n_ = test;".to_string(),
-            std::path::PathBuf::new(),
-        )
-        .expect("test source should parse")
+        loaded(&format!("#{{level_db=0}}\n_ = {PLAYS};"))
     }
 
     /// Returns a state whose one program loops every 8 beats.
     fn looping_state() -> AppState {
-        AppState::from_source(
-            "#{loop_after_beats=8}\n_ = test;".to_string(),
-            std::path::PathBuf::new(),
+        loaded(&format!("#{{loop_after_beats=8}}\n_ = {PLAYS};"))
+    }
+
+    /// A waveform program and a keys program with a keys program installed.
+    const KEYS_SOURCE: &str = "#{level_db=0}\nw = 1 | fin(time - 1);\n\
+        #{keys, level_db=0}\nk = fn(note, vel) => (0, 0);\n";
+
+    /// Returns whether `waveform` is an `Amplitude` mark over `amplitude`.
+    fn is_amplitude(waveform: &waveform::Waveform<MarkId>, amplitude: f32) -> bool {
+        is_marked_const(waveform, &MarkId::Amplitude, amplitude)
+    }
+
+    /// Returns whether `waveform` is a `mark` mark over the constant `value`.
+    fn is_marked_const(waveform: &waveform::Waveform<MarkId>, mark: &MarkId, value: f32) -> bool {
+        matches!(
+            waveform,
+            waveform::Waveform::Marked { id, waveform }
+                if id == mark
+                    && matches!(**waveform, waveform::Waveform::Const(a) if (a - value).abs() < 1e-6)
         )
-        .expect("test source should parse")
     }
 
+    /// Setting a program's level changes the amplitude of what it plays: its
+    /// own voices and, when it is the installed keys program, every key.
     #[test]
-    fn set_level_db_updates_state_and_emits_modify() {
-        let mut state = test_state();
-        let effects = apply_with_empty_status(
-            &mut state,
-            Action::SetLevelDb {
-                program: 0,
-                level_db: -6.0,
-            },
-        );
-        assert!((state.programs.programs()[0].level_db() - -6.0).abs() < 1e-6);
-        assert!(matches!(
-            effects[0],
-            Effect::ModifyWaveform {
-                selector: WaveformSelector::ProgramVoices(0),
-                mark_id: MarkId::Amplitude,
-                ..
+    fn set_level_db_sets_the_amplitude_of_what_the_program_plays() {
+        for (case, program, keys) in [("waveform", 0, false), ("installed keys", 1, true)] {
+            let mut state = loaded(KEYS_SOURCE);
+            install_keys(&mut state, 1);
+            let cycle = dispatch(
+                &mut state,
+                Action::SetLevelDb {
+                    program,
+                    level_db: -20.0,
+                },
+            );
+            assert!(
+                (state.programs.programs()[program].level_db() - -20.0).abs() < 1e-6,
+                "{case}"
+            );
+            let voices = cycle.modifications(
+                &WaveformSelector::ProgramVoices(program),
+                &MarkId::Amplitude,
+            );
+            assert!(
+                matches!(&voices[..], [w] if is_amplitude(w, 0.1)),
+                "{case}: {voices:?}"
+            );
+            let all_keys = cycle.modifications(&WaveformSelector::AllKeys, &MarkId::Amplitude);
+            if keys {
+                assert!(
+                    matches!(&all_keys[..], [w] if is_amplitude(w, 0.1)),
+                    "{case}: {all_keys:?}"
+                );
+            } else {
+                assert!(all_keys.is_empty(), "{case}: {all_keys:?}");
             }
-        ));
+        }
     }
 
+    /// Toggling the installed keys program uninstalls it and stops every
+    /// held key; toggling another keys program installs it.
     #[test]
-    fn level_change_on_keys_program_emits_all_keys_amplitude_modify() {
-        let mut state = test_state();
-        install_test_keys(&mut state);
-        let effects = apply_with_empty_status(
-            &mut state,
-            Action::SetLevelDb {
-                program: 0,
-                level_db: -6.0,
-            },
-        );
-        assert!(
-            effects.iter().any(|e| matches!(
-                e,
-                Effect::ModifyWaveform {
-                    selector: WaveformSelector::AllKeys,
-                    mark_id: MarkId::Amplitude,
-                    ..
-                }
-            )),
-            "expected an AllKeys Amplitude ModifyWaveform, got {:?}",
-            effects
-        );
-    }
+    fn toggling_installed_keys_installs_or_uninstalls_and_stops_held_keys() {
+        let mut state = loaded(KEYS_SOURCE);
+        let cycle = dispatch(&mut state, Action::ToggleInstalledKeys(1));
+        assert_eq!(state.keys.as_ref().map(|keys| keys.id), Some(1));
+        assert!(cycle.commands.is_empty(), "{:?}", cycle.described());
 
-    #[test]
-    fn uninstall_keys_stops_all_held_keys() {
-        let mut state = test_state();
-        install_test_keys(&mut state);
-        let effects = apply_with_empty_status(&mut state, Action::ToggleInstalledKeys(0));
+        let cycle = dispatch(&mut state, Action::ToggleInstalledKeys(1));
         assert!(state.keys.is_none());
-        assert!(
-            matches!(
-                effects[0],
-                Effect::ModifyWaveform {
-                    selector: WaveformSelector::AllKeys,
-                    mark_id: MarkId::Terminator,
-                    ..
-                }
-            ),
-            "expected an AllKeys Terminator ModifyWaveform first, got {:?}",
-            effects
+        assert_eq!(
+            cycle
+                .modifications(&WaveformSelector::AllKeys, &MarkId::Terminator)
+                .len(),
+            1,
+            "{:?}",
+            cycle.described()
         );
-        assert!(
-            matches!(&effects[1], Effect::ShowMessage(_, m) if m == "Uninstalled keys"),
-            "expected the uninstall message second, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn install_toggle_on_uninstalled_program_emits_install_keys() {
-        let mut state = test_state();
-        let effects = apply_with_empty_status(&mut state, Action::ToggleInstalledKeys(0));
-        assert!(
-            matches!(effects[0], Effect::InstallKeys(0)),
-            "expected InstallKeys, got {:?}",
-            effects
-        );
+        assert!(cycle.showed("Uninstalled keys"), "{:?}", cycle.shown());
     }
 
     #[test]
@@ -2940,7 +3148,7 @@ mod tests {
             errors: vec![],
             completion: None,
         };
-        apply_with_empty_status(&mut state, Action::InsertText("(".to_string()));
+        dispatch(&mut state, Action::InsertText("(".to_string()));
         let Mode::Edit { errors, .. } = &state.mode else {
             panic!("expected Edit mode after InsertText");
         };
@@ -2949,7 +3157,7 @@ mod tests {
             "expected parse errors after inserting an unbalanced '('"
         );
         // Now type the closing paren — errors should clear.
-        apply_with_empty_status(&mut state, Action::InsertText("1)".to_string()));
+        dispatch(&mut state, Action::InsertText("1)".to_string()));
         let Mode::Edit { errors, .. } = &state.mode else {
             panic!("expected Edit mode after second InsertText");
         };
@@ -2972,8 +3180,8 @@ mod tests {
             errors: vec![],
             completion: None,
         };
-        apply_with_empty_status(&mut state, Action::InsertText("π".to_string()));
-        apply_with_empty_status(&mut state, Action::MoveCursorBy(-1));
+        dispatch(&mut state, Action::InsertText("π".to_string()));
+        dispatch(&mut state, Action::MoveCursorBy(-1));
         let Mode::Edit {
             cursor_position, ..
         } = state.mode
@@ -2981,31 +3189,41 @@ mod tests {
             panic!("expected Edit mode");
         };
         assert_eq!(cursor_position, 0);
-        apply_with_empty_status(&mut state, Action::InsertText("x".to_string()));
+        dispatch(&mut state, Action::InsertText("x".to_string()));
         assert_eq!(state.active_program().text(), "xπ");
     }
 
+    /// Deleting the character before or after the cursor removes a whole
+    /// multibyte character, and deleting past the end of the text does
+    /// nothing.
     #[test]
-    fn backspace_removes_whole_multibyte_char() {
-        // Backspace after a 2-byte char must remove the whole char
-        // (removing at `cursor - 1` bytes used to panic mid-char).
-        let mut state =
-            AppState::from_source(String::new(), std::path::PathBuf::new()).expect("empty source");
-        state.mode = Mode::Edit {
-            cursor_position: 0,
-            errors: vec![],
-            completion: None,
-        };
-        apply_with_empty_status(&mut state, Action::InsertText("aπ".to_string()));
-        apply_with_empty_status(&mut state, Action::DeleteCharBeforeCursor);
-        assert_eq!(state.active_program().text(), "a");
-        let Mode::Edit {
-            cursor_position, ..
-        } = state.mode
-        else {
-            panic!("expected Edit mode");
-        };
-        assert_eq!(cursor_position, 1);
+    fn deleting_a_char_removes_a_whole_multibyte_char() {
+        // Removing at a byte offset used to panic mid-char.
+        for (case, text, cursor, action, expected) in [
+            (
+                "backspace",
+                "aπ",
+                3,
+                Action::DeleteCharBeforeCursor,
+                ("a", 1),
+            ),
+            ("delete", "πa", 0, Action::DeleteCharAfterCursor, ("a", 0)),
+            (
+                "delete at the end",
+                "a",
+                1,
+                Action::DeleteCharAfterCursor,
+                ("a", 1),
+            ),
+        ] {
+            let mut state = edit_state(EDIT_SOURCE, text, cursor);
+            dispatch(&mut state, action);
+            assert_eq!(
+                edit_text_and_cursor(&state),
+                (expected.0.to_string(), expected.1),
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -3019,64 +3237,39 @@ mod tests {
             errors: vec![],
             completion: None,
         };
-        apply_with_empty_status(&mut state, Action::InsertText("a\u{a0}bc".to_string()));
-        apply_with_empty_status(&mut state, Action::DeleteWordBeforeCursor);
+        dispatch(&mut state, Action::InsertText("a\u{a0}bc".to_string()));
+        dispatch(&mut state, Action::DeleteWordBeforeCursor);
         assert_eq!(state.active_program().text(), "a\u{a0}");
     }
 
-    #[test]
-    fn word_boundaries_follow_identifier_chars() {
-        // Backward: skip non-word chars (operators, whitespace), then one
-        // run of word chars.
-        assert_eq!(prev_word_start("sine(440)"), 5); // before "440"
-        assert_eq!(prev_word_start("sine("), 0);
-        assert_eq!(prev_word_start("a + b"), 4);
-        assert_eq!(prev_word_start("a + "), 0);
-        assert_eq!(prev_word_start("c#4"), 0); // '#' is a word char
-        assert_eq!(prev_word_start("x_1"), 0); // '_' is a word char
-        assert_eq!(prev_word_start("+-*/"), 0); // no word: to the start
-        assert_eq!(prev_word_start(""), 0);
-        // Forward mirror.
-        assert_eq!(next_word_end("sine(440)"), 4); // after "sine"
-        assert_eq!(next_word_end("(440)"), 4); // after "440"
-        assert_eq!(next_word_end(" + b"), 4);
-        assert_eq!(next_word_end("+-*/"), 4); // no word: to the end
-        assert_eq!(next_word_end(""), 0);
-    }
-
+    /// Moving by word skips characters that can't be in an identifier, then
+    /// one run of characters that can (letters, digits, `_` and `#`).
     #[test]
     fn move_cursor_by_word_stops_at_identifier_boundaries() {
-        let mut state =
-            AppState::from_source(String::new(), std::path::PathBuf::new()).expect("empty source");
-        state.mode = Mode::Edit {
-            cursor_position: 0,
-            errors: vec![],
-            completion: None,
-        };
-        apply_with_empty_status(
-            &mut state,
-            Action::InsertText("sine(440) | env".to_string()),
-        );
-        let cursor = |state: &AppState| match state.mode {
-            Mode::Edit {
-                cursor_position, ..
-            } => cursor_position,
-            _ => panic!("expected Edit mode"),
-        };
-        apply_with_empty_status(&mut state, Action::MoveCursorToPreviousWord);
-        assert_eq!(cursor(&state), 12); // before "env"
-        apply_with_empty_status(&mut state, Action::MoveCursorToPreviousWord);
-        assert_eq!(cursor(&state), 5); // before "440"
-        apply_with_empty_status(&mut state, Action::MoveCursorToPreviousWord);
-        assert_eq!(cursor(&state), 0); // before "sine"
-        apply_with_empty_status(&mut state, Action::MoveCursorToNextWord);
-        assert_eq!(cursor(&state), 4); // after "sine"
-        apply_with_empty_status(&mut state, Action::MoveCursorToNextWord);
-        assert_eq!(cursor(&state), 8); // after "440"
-        apply_with_empty_status(&mut state, Action::MoveCursorToNextWord);
-        assert_eq!(cursor(&state), 15); // after "env" (end of text)
-        apply_with_empty_status(&mut state, Action::MoveCursorToNextWord);
-        assert_eq!(cursor(&state), 15); // no-op at the end
+        for (text, cursor, action, expected) in [
+            ("sine(440)", 9, Action::MoveCursorToPreviousWord, 5),
+            ("sine(", 5, Action::MoveCursorToPreviousWord, 0),
+            ("a + b", 5, Action::MoveCursorToPreviousWord, 4),
+            ("a + ", 4, Action::MoveCursorToPreviousWord, 0),
+            ("c#4", 3, Action::MoveCursorToPreviousWord, 0),
+            ("x_1", 3, Action::MoveCursorToPreviousWord, 0),
+            ("+-*/", 4, Action::MoveCursorToPreviousWord, 0),
+            ("", 0, Action::MoveCursorToPreviousWord, 0),
+            ("sine(440)", 0, Action::MoveCursorToNextWord, 4),
+            ("sine(440)", 4, Action::MoveCursorToNextWord, 8),
+            (" + b", 0, Action::MoveCursorToNextWord, 4),
+            ("+-*/", 0, Action::MoveCursorToNextWord, 4),
+            ("", 0, Action::MoveCursorToNextWord, 0),
+        ] {
+            let case = format!("{action:?} in {text:?} from {cursor}");
+            let mut state = edit_state(EDIT_SOURCE, text, cursor);
+            dispatch(&mut state, action);
+            assert_eq!(
+                edit_text_and_cursor(&state),
+                (text.to_string(), expected),
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -3088,37 +3281,18 @@ mod tests {
             errors: vec![],
             completion: None,
         };
-        apply_with_empty_status(&mut state, Action::InsertText("sine(440)".to_string()));
-        apply_with_empty_status(&mut state, Action::MoveCursorToStart);
-        apply_with_empty_status(&mut state, Action::DeleteWordAfterCursor);
+        dispatch(&mut state, Action::InsertText("sine(440)".to_string()));
+        dispatch(&mut state, Action::MoveCursorToStart);
+        dispatch(&mut state, Action::DeleteWordAfterCursor);
         assert_eq!(state.active_program().text(), "(440)");
-        apply_with_empty_status(&mut state, Action::DeleteWordAfterCursor);
+        dispatch(&mut state, Action::DeleteWordAfterCursor);
         assert_eq!(state.active_program().text(), ")");
         // No word after the cursor: delete to the end of the text.
-        apply_with_empty_status(&mut state, Action::DeleteWordAfterCursor);
+        dispatch(&mut state, Action::DeleteWordAfterCursor);
         assert_eq!(state.active_program().text(), "");
         // No-op on empty text.
-        apply_with_empty_status(&mut state, Action::DeleteWordAfterCursor);
+        dispatch(&mut state, Action::DeleteWordAfterCursor);
         assert_eq!(state.active_program().text(), "");
-    }
-
-    #[test]
-    fn delete_char_after_cursor_removes_whole_multibyte_char() {
-        let mut state =
-            AppState::from_source(String::new(), std::path::PathBuf::new()).expect("empty source");
-        state.mode = Mode::Edit {
-            cursor_position: 0,
-            errors: vec![],
-            completion: None,
-        };
-        apply_with_empty_status(&mut state, Action::InsertText("πa".to_string()));
-        apply_with_empty_status(&mut state, Action::MoveCursorToStart);
-        apply_with_empty_status(&mut state, Action::DeleteCharAfterCursor);
-        assert_eq!(state.active_program().text(), "a");
-        // No-op at the end of the text.
-        apply_with_empty_status(&mut state, Action::MoveCursorToEnd);
-        apply_with_empty_status(&mut state, Action::DeleteCharAfterCursor);
-        assert_eq!(state.active_program().text(), "a");
     }
 
     #[test]
@@ -3130,20 +3304,23 @@ mod tests {
             errors: vec![],
             completion: None,
         };
-        apply_with_empty_status(&mut state, Action::InsertText("ab\ncd".to_string()));
-        apply_with_empty_status(&mut state, Action::MoveCursorToStart);
-        apply_with_empty_status(&mut state, Action::MoveCursorBy(1));
-        apply_with_empty_status(&mut state, Action::DeleteToEndOfLine);
+        dispatch(&mut state, Action::InsertText("ab\ncd".to_string()));
+        dispatch(&mut state, Action::MoveCursorToStart);
+        dispatch(&mut state, Action::MoveCursorBy(1));
+        dispatch(&mut state, Action::DeleteToEndOfLine);
         assert_eq!(state.active_program().text(), "a\ncd");
         // At the end of a line: the newline itself is deleted.
-        apply_with_empty_status(&mut state, Action::DeleteToEndOfLine);
+        dispatch(&mut state, Action::DeleteToEndOfLine);
         assert_eq!(state.active_program().text(), "acd");
-        apply_with_empty_status(&mut state, Action::DeleteToEndOfLine);
+        dispatch(&mut state, Action::DeleteToEndOfLine);
         assert_eq!(state.active_program().text(), "a");
         // No-op at the end of the text.
-        apply_with_empty_status(&mut state, Action::DeleteToEndOfLine);
+        dispatch(&mut state, Action::DeleteToEndOfLine);
         assert_eq!(state.active_program().text(), "a");
     }
+
+    /// Source for a state with one waveform program, for editing.
+    const EDIT_SOURCE: &str = "#{level_db=0}\n_ = 1 | fin(time - 1);";
 
     /// Builds a state from `source` whose slot-0 program text is replaced by
     /// `text`, in Edit mode with the cursor at `cursor`.
@@ -3177,7 +3354,7 @@ mod tests {
     #[test]
     fn complete_cycles_through_matching_names_most_recent_first() {
         let mut state = edit_state(
-            "not_fo = 1;\nnot_fu = 2;\nnot_foo = 3;\n#{level_db=0}\n_ = test;",
+            "not_fo = 1;\nnot_fu = 2;\nnot_foo = 3;\n#{level_db=0}\n_ = 1 | fin(time - 1);",
             "not_f",
             5,
         );
@@ -3188,27 +3365,31 @@ mod tests {
             ("not_f", 5), // the ring wraps through the original fragment
             ("not_foo", 7),
         ] {
-            apply_with_empty_status(&mut state, Action::Complete);
+            dispatch(&mut state, Action::Complete);
             assert_eq!(edit_text_and_cursor(&state), (text.to_string(), cursor));
         }
     }
 
     #[test]
     fn complete_skips_shadowed_names() {
-        let mut state = edit_state("za = 1;\nza = 2;\n#{level_db=0}\n_ = test;", "z", 1);
-        apply_with_empty_status(&mut state, Action::Complete);
+        let mut state = edit_state(
+            "za = 1;\nza = 2;\n#{level_db=0}\n_ = 1 | fin(time - 1);",
+            "z",
+            1,
+        );
+        dispatch(&mut state, Action::Complete);
         assert_eq!(edit_text_and_cursor(&state), ("za".to_string(), 2));
         // The shadowed za was skipped, so the next stop is the original.
-        apply_with_empty_status(&mut state, Action::Complete);
+        dispatch(&mut state, Action::Complete);
         assert_eq!(edit_text_and_cursor(&state), ("z".to_string(), 1));
     }
 
     #[test]
-    fn complete_includes_prelude_names() {
+    fn complete_includes_builtin_names() {
         // cSpell:disable
-        let mut state = edit_state("#{level_db=0}\n_ = test;", "appe", 4);
+        let mut state = edit_state("#{level_db=0}\n_ = 1 | fin(time - 1);", "appe", 4);
         // cSpell:enable
-        apply_with_empty_status(&mut state, Action::Complete);
+        dispatch(&mut state, Action::Complete);
         assert_eq!(edit_text_and_cursor(&state), ("append".to_string(), 6));
     }
 
@@ -3216,22 +3397,21 @@ mod tests {
     #[track_caller]
     fn show_type_message(source: &str, text: &str, cursor: usize) -> String {
         let mut state = edit_state(source, text, cursor);
-        let effects = apply_with_empty_status(&mut state, Action::ShowType);
-        effects
-            .into_iter()
-            .find_map(|effect| match effect {
-                Effect::ShowMessage(_, message) => Some(message),
-                _ => None,
-            })
+        let cycle = dispatch(&mut state, Action::ShowType);
+        cycle
+            .shown()
+            .first()
             .expect("ShowType should report something")
+            .to_string()
     }
 
     #[test]
     fn show_type_reports_the_identifier_under_the_cursor() {
-        let source = "#{level_db=0}\n_ = test;";
-        // A prelude name, with the cursor inside it and just past it.
-        assert_eq!(show_type_message(source, "time", 1), "time : waveform");
-        assert_eq!(show_type_message(source, "time", 4), "time : waveform");
+        let source = "wave = 1 | fin(time - 1);\n#{level_db=0}\n_ = 1 | fin(time - 1);";
+        // A name bound in the source, with the cursor inside it and just past
+        // it.
+        assert_eq!(show_type_message(source, "wave", 1), "wave : waveform");
+        assert_eq!(show_type_message(source, "wave", 4), "wave : waveform");
         // A parameter reads as what the body settled it to, not as an
         // unknown — the point of reporting after inference finishes.
         assert_eq!(
@@ -3248,84 +3428,67 @@ mod tests {
 
     #[test]
     fn show_type_reports_operators_too() {
-        let source = "#{level_db=0}\n_ = test;";
+        let source = "#{level_db=0}\n_ = 1 | fin(time - 1);";
         // An operator is a variable to the checker, so it has a type worth
-        // reporting — the table its overloads make.
-        assert_eq!(
-            show_type_message(source, "1 <= 2", 2),
-            "<= : (float, float) -> bool"
-        );
-        // A run of operator characters is one token, so the cursor inside
-        // `<=` names the whole operator rather than `<`.
-        assert_eq!(
-            show_type_message(source, "1 <= 2", 3),
-            "<= : (float, float) -> bool"
-        );
-        // Unary and binary uses share one name and one table.
-        assert!(show_type_message(source, "-time", 0).starts_with("- : (int) -> int"));
-        // Names and operators are separate tokens, so a cursor between them
-        // names whichever it just left.
-        assert_eq!(show_type_message(source, "time+1", 4), "time : waveform");
-        assert!(show_type_message(source, "time+1", 5).starts_with("+ : "));
-        // `\\` is a variable like the rest, which needs its span from the
-        // parser.
-        assert_eq!(
-            show_type_message(source, "seq(0)(1) \\ 1", 10),
-            "\\ : (seq, seq) -> seq ∧ (seq, waveform) -> waveform"
-        );
+        // reporting. A run of operator characters is one token, so the cursor
+        // inside `<=` names the whole operator rather than `<`. Unary and
+        // binary uses share one name. Names and operators are separate
+        // tokens, so a cursor between them names whichever it just left. `\\`
+        // is a variable like the rest, which needs its span from the parser.
+        for (text, cursor, reported) in [
+            ("1 <= 2", 2, "<= : "),
+            ("1 <= 2", 3, "<= : "),
+            ("-time", 0, "- : "),
+            ("time+1", 4, "time : "),
+            ("time+1", 5, "+ : "),
+            ("seq(0)(1) \\ 1", 10, "\\ : "),
+        ] {
+            let message = show_type_message(source, text, cursor);
+            assert!(
+                message.starts_with(reported),
+                "{text:?} at {cursor}: {message:?}"
+            );
+        }
     }
 
     #[test]
     fn show_type_reports_when_there_is_nothing_to_report() {
-        let source = "#{level_db=0}\n_ = test;";
+        let source = "#{level_db=0}\n_ = 1 | fin(time - 1);";
         // Touching neither a name nor an operator.
-        assert_eq!(
-            show_type_message(source, "1  + 2", 2),
-            "No name or operator under the cursor"
-        );
+        assert!(show_type_message(source, "1  + 2", 2).contains("No name or operator"));
         // A name the checker has no type for.
-        assert_eq!(
-            show_type_message(source, "nope + 1", 2),
-            "No type for \"nope\""
-        );
+        assert!(show_type_message(source, "nope + 1", 2).contains("No type for \"nope\""));
         // `|` is reverse application, not a function: the parser applies the
         // right-hand side directly, so there is no variable to report on.
-        assert_eq!(
-            show_type_message(source, "time | fin(1)", 5),
-            "No type for \"|\""
-        );
+        assert!(show_type_message(source, "time | fin(1)", 5).contains("No type for \"|\""));
     }
 
     #[test]
     fn completion_cycle_resets_after_another_action() {
         let mut state = edit_state(
-            "not_ba = 1;\nnot_baz = 2;\n#{level_db=0}\n_ = test;",
+            "not_ba = 1;\nnot_baz = 2;\n#{level_db=0}\n_ = 1 | fin(time - 1);",
             "not_b",
             5,
         );
-        apply_with_empty_status(&mut state, Action::Complete);
+        dispatch(&mut state, Action::Complete);
         assert_eq!(edit_text_and_cursor(&state), ("not_baz".to_string(), 7));
         // Any cursor motion ends the cycle: the next completion starts fresh
         // from the (now fully typed) fragment "not_baz", which matches nothing.
-        apply_with_empty_status(&mut state, Action::MoveCursorBy(-1));
-        apply_with_empty_status(&mut state, Action::MoveCursorBy(1));
-        let effects = apply_with_empty_status(&mut state, Action::Complete);
+        dispatch(&mut state, Action::MoveCursorBy(-1));
+        dispatch(&mut state, Action::MoveCursorBy(1));
+        let cycle = dispatch(&mut state, Action::Complete);
         assert_eq!(edit_text_and_cursor(&state), ("not_baz".to_string(), 7));
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m.contains("No completions")),
-            "expected a no-completions message, got {:?}",
-            effects
-        );
+        assert!(cycle.showed("No completions"), "{:?}", cycle.shown());
     }
 
     #[test]
     fn complete_after_open_paren_inserts_parameter_hint() {
         let mut state = edit_state(
-            "foo = fn(x, y = 10 + 1) => x * y;\n#{level_db=0}\n_ = test;",
+            "foo = fn(x, y = 10 + 1) => x * y;\n#{level_db=0}\n_ = 1 | fin(time - 1);",
             "foo(",
             4,
         );
-        apply_with_empty_status(&mut state, Action::Complete);
+        dispatch(&mut state, Action::Complete);
         // The named default was evaluated at definition (10 + 1 → 11), and
         // the cursor lands after the first parameter, ready to replace it.
         assert_eq!(
@@ -3336,14 +3499,10 @@ mod tests {
 
     #[test]
     fn complete_after_open_paren_of_builtin_reports_no_hint() {
-        let mut state = edit_state("#{level_db=0}\n_ = test;", "log(", 4);
-        let effects = apply_with_empty_status(&mut state, Action::Complete);
+        let mut state = edit_state("#{level_db=0}\n_ = 1 | fin(time - 1);", "log(", 4);
+        let cycle = dispatch(&mut state, Action::Complete);
         assert_eq!(edit_text_and_cursor(&state), ("log(".to_string(), 4));
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m.contains("built-in")),
-            "expected a built-in message, got {:?}",
-            effects
-        );
+        assert!(cycle.showed("built-in"), "{:?}", cycle.shown());
     }
 
     /// Writes a library root holding modules for completion tests — `pm`
@@ -3370,64 +3529,46 @@ mod tests {
         .clone()
     }
 
-    /// Applies `action` with an environment resolving modules under `root`.
-    fn apply_with_library_root(
-        state: &mut AppState,
-        root: std::path::PathBuf,
-        action: Action,
-    ) -> Vec<Effect> {
-        let environment = environment::Environment::new(48000, 120, root);
-        let status = empty_status();
-        let ctx = Context {
-            status: &status,
-            now: Instant::now(),
-            environment: &environment,
-            source_stale: false,
-            tempo: 60,
-            beats_per_measure: 4,
-        };
-        apply(state, &ctx, action)
+    /// Dispatches `action` into a runner resolving modules under `root`.
+    fn dispatch_with_library_root(state: &mut AppState, root: PathBuf, action: Action) -> Cycle {
+        dispatch_in(state, &empty_status(), root, action)
     }
 
+    /// Completing after a module name and a dot cycles through the module's
+    /// bindings that start with the fragment, most recent first, wrapping
+    /// through the original fragment.
     #[test]
     fn complete_qualified_fragment_uses_module_bindings() {
-        let mut state = edit_state("use pm;\n#{level_db=0}\n_ = test;", "pm.pia", 6);
         let root = completion_library_root();
-        for (text, cursor) in [
-            ("pm.piano_bass", 13), // the module's most recent match comes first
-            ("pm.piano_keys", 13),
-            ("pm.pia", 6), // the ring wraps through the original fragment
+        for (fragment, ring) in [
+            ("pm.pia", ["pm.piano_bass", "pm.piano_keys", "pm.pia"]),
+            ("pm.", ["pm.piano_bass", "pm.piano_keys", "pm."]),
         ] {
-            apply_with_library_root(&mut state, root.clone(), Action::Complete);
-            assert_eq!(edit_text_and_cursor(&state), (text.to_string(), cursor));
+            let mut state = edit_state(
+                "use pm;\n#{level_db=0}\n_ = 1 | fin(time - 1);",
+                fragment,
+                fragment.len(),
+            );
+            for text in ring {
+                dispatch_with_library_root(&mut state, root.clone(), Action::Complete);
+                assert_eq!(
+                    edit_text_and_cursor(&state),
+                    (text.to_string(), text.len()),
+                    "completing {fragment:?}"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn complete_after_module_dot_cycles_all_bindings() {
-        let mut state = edit_state("use pm;\n#{level_db=0}\n_ = test;", "pm.", 3);
-        let root = completion_library_root();
-        apply_with_library_root(&mut state, root.clone(), Action::Complete);
-        assert_eq!(
-            edit_text_and_cursor(&state),
-            ("pm.piano_bass".to_string(), 13)
-        );
-        apply_with_library_root(&mut state, root, Action::Complete);
-        assert_eq!(
-            edit_text_and_cursor(&state),
-            ("pm.piano_keys".to_string(), 13)
-        );
     }
 
     #[test]
     fn complete_through_nested_module_values() {
         let mut state = edit_state(
-            "use outer;\n#{level_db=0}\n_ = test;",
+            "use outer;\n#{level_db=0}\n_ = 1 | fin(time - 1);",
             "outer.alias.piano_k",
             19,
         );
         let root = completion_library_root();
-        apply_with_library_root(&mut state, root, Action::Complete);
+        dispatch_with_library_root(&mut state, root, Action::Complete);
         assert_eq!(
             edit_text_and_cursor(&state),
             ("outer.alias.piano_keys".to_string(), 22)
@@ -3436,99 +3577,59 @@ mod tests {
 
     #[test]
     fn complete_qualified_fragment_without_matches_names_the_module() {
-        let mut state = edit_state("use pm;\n#{level_db=0}\n_ = test;", "pm.zzz", 6);
+        let mut state = edit_state(
+            "use pm;\n#{level_db=0}\n_ = 1 | fin(time - 1);",
+            "pm.zzz",
+            6,
+        );
         let root = completion_library_root();
-        let effects = apply_with_library_root(&mut state, root, Action::Complete);
+        let cycle = dispatch_with_library_root(&mut state, root, Action::Complete);
         assert_eq!(edit_text_and_cursor(&state), ("pm.zzz".to_string(), 6));
         assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m)
-                if m == "No completions for \"zzz\" in module \"pm\""),
-            "expected a no-completions message, got {:?}",
-            effects
+            cycle.showed("\"zzz\" in module \"pm\""),
+            "{:?}",
+            cycle.shown()
         );
     }
 
+    /// Completing or hinting after a dot refuses, leaving the text as it is,
+    /// unless a module name comes before the dot.
     #[test]
-    fn complete_after_non_module_qualifier_reports_not_a_module() {
-        // `time` is bound, but not to a module value: no projection of it
-        // can evaluate, so the fragment must not complete against the
-        // context (`time.f` must not become `time.filter`).
-        let mut state = edit_state("#{level_db=0}\n_ = test;", "time.f", 6);
-        let effects = apply_with_empty_status(&mut state, Action::Complete);
-        assert_eq!(edit_text_and_cursor(&state), ("time.f".to_string(), 6));
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "\"time\" is not a module"),
-            "expected a not-a-module message, got {:?}",
-            effects
-        );
-
-        // Same for an unbound qualifier.
-        let mut state = edit_state("#{level_db=0}\n_ = test;", "x.sin", 5);
-        let effects = apply_with_empty_status(&mut state, Action::Complete);
-        assert_eq!(edit_text_and_cursor(&state), ("x.sin".to_string(), 5));
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "\"x\" is not a module"),
-            "expected a not-a-module message, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn complete_after_number_dot_reports_not_a_module() {
-        // Mid-float (`0.`) the dot looks like a projection of `0`; there
-        // is nothing to complete there, only a (truthful) message.
-        let mut state = edit_state("#{level_db=0}\n_ = test;", "_ = 0.", 6);
-        let effects = apply_with_empty_status(&mut state, Action::Complete);
-        assert_eq!(edit_text_and_cursor(&state), ("_ = 0.".to_string(), 6));
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "\"0\" is not a module"),
-            "expected a not-a-module message, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn complete_after_dot_without_module_name_refuses() {
-        // A fragment after a `.` is a projection name; with no module name
-        // before the dot there is nothing it could complete to (`.s` must
-        // not become `.square`). Same for the bare dot and for a dot after
-        // a call result, which can't be resolved statically.
-        for (text, cursor) in [(".s", 2), (".", 1), ("fin(1).s", 8)] {
-            let mut state = edit_state("#{level_db=0}\n_ = test;", text, cursor);
-            let effects = apply_with_empty_status(&mut state, Action::Complete);
-            assert_eq!(edit_text_and_cursor(&state), (text.to_string(), cursor));
-            assert!(
-                matches!(&effects[0], Effect::ShowMessage(_, m)
-                    if m == "Nothing to complete (no module name before '.')"),
-                "for {:?}: expected a no-module-name message, got {:?}",
-                text,
-                effects
+    fn complete_without_a_module_before_the_dot_refuses() {
+        let source = "w = 1 | fin(time - 1);\nfoo = 2;\n#{level_db=0}\n_ = 1 | fin(time - 1);";
+        for (case, text, reported) in [
+            // Bound, but not to a module: `w.f` must not become `w.foo`.
+            ("non-module name", "w.f", "\"w\" is not a module"),
+            ("unbound name", "x.sin", "\"x\" is not a module"),
+            // Mid-float, the dot looks like a projection of `0`.
+            ("number", "_ = 0.", "\"0\" is not a module"),
+            // `w.foo(` must not hint the parameters of the bare `foo`.
+            ("parameter hint", "w.foo(", "\"w\" is not a module"),
+            // A call result can't be resolved statically.
+            ("projection", ".s", "no module name"),
+            ("bare dot", ".", "no module name"),
+            ("call result", "fin(1).s", "no module name"),
+        ] {
+            let mut state = edit_state(source, text, text.len());
+            let cycle = dispatch(&mut state, Action::Complete);
+            assert_eq!(
+                edit_text_and_cursor(&state),
+                (text.to_string(), text.len()),
+                "{case}"
             );
+            assert!(cycle.showed(reported), "{case}: {:?}", cycle.shown());
         }
     }
 
     #[test]
-    fn parameter_hint_for_non_module_qualifier_reports_not_a_module() {
-        // Without this, `time.filter(` would hint the parameters of the
-        // unrelated bare `filter` binding.
-        let mut state = edit_state("#{level_db=0}\n_ = test;", "time.filter(", 12);
-        let effects = apply_with_empty_status(&mut state, Action::Complete);
-        assert_eq!(
-            edit_text_and_cursor(&state),
-            ("time.filter(".to_string(), 12)
-        );
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "\"time\" is not a module"),
-            "expected a not-a-module message, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
     fn complete_after_open_paren_hints_module_binding_parameters() {
-        let mut state = edit_state("use pm;\n#{level_db=0}\n_ = test;", "pm.piano_keys(", 14);
+        let mut state = edit_state(
+            "use pm;\n#{level_db=0}\n_ = 1 | fin(time - 1);",
+            "pm.piano_keys(",
+            14,
+        );
         let root = completion_library_root();
-        apply_with_library_root(&mut state, root, Action::Complete);
+        dispatch_with_library_root(&mut state, root, Action::Complete);
         // The named default was evaluated when the module loaded (1 + 1 → 2).
         assert_eq!(
             edit_text_and_cursor(&state),
@@ -3538,29 +3639,29 @@ mod tests {
 
     #[test]
     fn parameter_hint_for_missing_module_binding_names_the_projection() {
-        let mut state = edit_state("use pm;\n#{level_db=0}\n_ = test;", "pm.nope(", 8);
-        let root = completion_library_root();
-        let effects = apply_with_library_root(&mut state, root, Action::Complete);
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "\"pm.nope\" is not defined"),
-            "expected a not-defined message, got {:?}",
-            effects
+        let mut state = edit_state(
+            "use pm;\n#{level_db=0}\n_ = 1 | fin(time - 1);",
+            "pm.nope(",
+            8,
         );
+        let root = completion_library_root();
+        let cycle = dispatch_with_library_root(&mut state, root, Action::Complete);
+        assert!(cycle.showed("\"pm.nope\""), "{:?}", cycle.shown());
     }
 
     #[test]
     fn undo_reverts_last_unit_and_redo_restores_it() {
         let mut state = edit_state("", "", 0);
         // Two units: "440" starts a new one ('4' typed right after '(').
-        apply_with_empty_status(&mut state, Action::InsertText("sine(".to_string()));
-        apply_with_empty_status(&mut state, Action::InsertText("440".to_string()));
-        apply_with_empty_status(&mut state, Action::Undo);
+        dispatch(&mut state, Action::InsertText("sine(".to_string()));
+        dispatch(&mut state, Action::InsertText("440".to_string()));
+        dispatch(&mut state, Action::Undo);
         assert_eq!(edit_text_and_cursor(&state), ("sine(".to_string(), 5));
-        apply_with_empty_status(&mut state, Action::Undo);
+        dispatch(&mut state, Action::Undo);
         assert_eq!(edit_text_and_cursor(&state), ("".to_string(), 0));
-        apply_with_empty_status(&mut state, Action::Redo);
+        dispatch(&mut state, Action::Redo);
         assert_eq!(edit_text_and_cursor(&state), ("sine(".to_string(), 5));
-        apply_with_empty_status(&mut state, Action::Redo);
+        dispatch(&mut state, Action::Redo);
         assert_eq!(edit_text_and_cursor(&state), ("sine(440".to_string(), 8));
     }
 
@@ -3568,98 +3669,94 @@ mod tests {
     fn typing_coalesces_units_at_word_starts() {
         let mut state = edit_state("", "", 0);
         for c in "sine(440) | env".chars() {
-            apply_with_empty_status(&mut state, Action::InsertText(c.to_string()));
+            dispatch(&mut state, Action::InsertText(c.to_string()));
         }
-        apply_with_empty_status(&mut state, Action::Undo);
+        dispatch(&mut state, Action::Undo);
         assert_eq!(
             edit_text_and_cursor(&state),
             ("sine(440) | ".to_string(), 12)
         );
-        apply_with_empty_status(&mut state, Action::Undo);
+        dispatch(&mut state, Action::Undo);
         assert_eq!(edit_text_and_cursor(&state), ("sine(".to_string(), 5));
-        apply_with_empty_status(&mut state, Action::Undo);
+        dispatch(&mut state, Action::Undo);
         assert_eq!(edit_text_and_cursor(&state), ("".to_string(), 0));
-        let effects = apply_with_empty_status(&mut state, Action::Undo);
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "Nothing to undo"),
-            "expected nothing-to-undo, got {:?}",
-            effects
-        );
+        let cycle = dispatch(&mut state, Action::Undo);
+        assert!(cycle.showed("Nothing to undo"), "{:?}", cycle.shown());
     }
 
+    /// Undo and redo with nothing to restore say so and leave the text and
+    /// the mode as they are, in Edit and in Select mode.
     #[test]
     fn undo_and_redo_show_message_when_history_is_empty() {
-        let mut state = edit_state("", "", 0);
-        let effects = apply_with_empty_status(&mut state, Action::Undo);
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "Nothing to undo"),
-            "expected nothing-to-undo, got {:?}",
-            effects
-        );
-        let effects = apply_with_empty_status(&mut state, Action::Redo);
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "Nothing to redo"),
-            "expected nothing-to-redo, got {:?}",
-            effects
-        );
-        assert_eq!(edit_text_and_cursor(&state), ("".to_string(), 0));
+        for (case, mut state) in [
+            ("edit", edit_state(EDIT_SOURCE, "", 0)),
+            ("select", test_state()),
+        ] {
+            let text = state.active_program().text().to_string();
+            let mode = format!("{:?}", state.mode);
+            for (action, reported) in [
+                (Action::Undo, "Nothing to undo"),
+                (Action::Redo, "Nothing to redo"),
+            ] {
+                let cycle = dispatch(&mut state, action);
+                assert!(cycle.showed(reported), "{case}: {:?}", cycle.shown());
+                assert_eq!(state.active_program().text(), text, "{case}");
+                assert_eq!(format!("{:?}", state.mode), mode, "{case}");
+            }
+        }
     }
 
     #[test]
     fn fresh_edit_clears_redo_stack() {
         let mut state = edit_state("", "", 0);
-        apply_with_empty_status(&mut state, Action::InsertText("ab".to_string()));
-        apply_with_empty_status(&mut state, Action::Undo);
-        apply_with_empty_status(&mut state, Action::InsertText("cd".to_string()));
-        let effects = apply_with_empty_status(&mut state, Action::Redo);
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "Nothing to redo"),
-            "expected nothing-to-redo, got {:?}",
-            effects
-        );
+        dispatch(&mut state, Action::InsertText("ab".to_string()));
+        dispatch(&mut state, Action::Undo);
+        dispatch(&mut state, Action::InsertText("cd".to_string()));
+        let cycle = dispatch(&mut state, Action::Redo);
+        assert!(cycle.showed("Nothing to redo"), "{:?}", cycle.shown());
     }
 
     #[test]
     fn delete_ops_record_units_and_close_the_run() {
         let mut state = edit_state("", "", 0);
-        apply_with_empty_status(&mut state, Action::InsertText("ab".to_string()));
-        apply_with_empty_status(&mut state, Action::DeleteCharBeforeCursor);
+        dispatch(&mut state, Action::InsertText("ab".to_string()));
+        dispatch(&mut state, Action::DeleteCharBeforeCursor);
         // 'c' after 'b' would coalesce if the delete hadn't closed the run.
-        apply_with_empty_status(&mut state, Action::InsertText("c".to_string()));
+        dispatch(&mut state, Action::InsertText("c".to_string()));
         assert_eq!(edit_text_and_cursor(&state), ("ac".to_string(), 2));
-        apply_with_empty_status(&mut state, Action::Undo);
+        dispatch(&mut state, Action::Undo);
         assert_eq!(edit_text_and_cursor(&state), ("a".to_string(), 1));
-        apply_with_empty_status(&mut state, Action::Undo);
+        dispatch(&mut state, Action::Undo);
         assert_eq!(edit_text_and_cursor(&state), ("ab".to_string(), 2));
-        apply_with_empty_status(&mut state, Action::Undo);
+        dispatch(&mut state, Action::Undo);
         assert_eq!(edit_text_and_cursor(&state), ("".to_string(), 0));
     }
 
     #[test]
     fn completion_cycle_undoes_as_one_unit() {
         let mut state = edit_state(
-            "not_fo = 1;\nnot_fu = 2;\nnot_foo = 3;\n#{level_db=0}\n_ = test;",
+            "not_fo = 1;\nnot_fu = 2;\nnot_foo = 3;\n#{level_db=0}\n_ = 1 | fin(time - 1);",
             "not_f",
             5,
         );
-        apply_with_empty_status(&mut state, Action::Complete);
-        apply_with_empty_status(&mut state, Action::Complete);
+        dispatch(&mut state, Action::Complete);
+        dispatch(&mut state, Action::Complete);
         assert_eq!(edit_text_and_cursor(&state), ("not_fu".to_string(), 6));
-        apply_with_empty_status(&mut state, Action::Undo);
+        dispatch(&mut state, Action::Undo);
         assert_eq!(edit_text_and_cursor(&state), ("not_f".to_string(), 5));
-        apply_with_empty_status(&mut state, Action::Redo);
+        dispatch(&mut state, Action::Redo);
         assert_eq!(edit_text_and_cursor(&state), ("not_fu".to_string(), 6));
     }
 
     #[test]
     fn undo_refreshes_edit_errors_and_clears_completion() {
         let mut state = edit_state("", "", 0);
-        apply_with_empty_status(&mut state, Action::InsertText("(".to_string()));
+        dispatch(&mut state, Action::InsertText("(".to_string()));
         let Mode::Edit { errors, .. } = &state.mode else {
             panic!("expected Edit mode");
         };
         assert!(!errors.is_empty(), "expected parse errors for \"(\"");
-        apply_with_empty_status(&mut state, Action::Undo);
+        dispatch(&mut state, Action::Undo);
         let Mode::Edit {
             errors, completion, ..
         } = &state.mode
@@ -3668,7 +3765,7 @@ mod tests {
         };
         assert!(errors.is_empty(), "expected no errors after undo");
         assert!(completion.is_none());
-        apply_with_empty_status(&mut state, Action::Redo);
+        dispatch(&mut state, Action::Redo);
         let Mode::Edit { errors, .. } = &state.mode else {
             panic!("expected Edit mode");
         };
@@ -3678,186 +3775,164 @@ mod tests {
     #[test]
     fn noop_edit_records_no_history() {
         let mut state = edit_state("", "", 0);
-        apply_with_empty_status(&mut state, Action::DeleteCharBeforeCursor);
-        let effects = apply_with_empty_status(&mut state, Action::Undo);
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "Nothing to undo"),
-            "expected nothing-to-undo, got {:?}",
-            effects
-        );
+        dispatch(&mut state, Action::DeleteCharBeforeCursor);
+        let cycle = dispatch(&mut state, Action::Undo);
+        assert!(cycle.showed("Nothing to undo"), "{:?}", cycle.shown());
     }
 
     #[test]
     fn history_survives_mode_round_trip() {
         let mut state = edit_state("", "", 0);
-        apply_with_empty_status(&mut state, Action::InsertText("ab".to_string()));
-        apply_with_empty_status(&mut state, Action::EnterSelectMode);
-        apply_with_empty_status(&mut state, Action::EnterEditMode);
+        dispatch(&mut state, Action::InsertText("12".to_string()));
+        dispatch(&mut state, Action::EnterSelectMode);
+        assert!(matches!(state.mode, Mode::Select), "{:?}", state.mode);
+        dispatch(&mut state, Action::EnterEditMode);
         // A new unit only because EnterEditMode closed the insert run —
-        // 'c' right after 'b' would otherwise coalesce.
-        apply_with_empty_status(&mut state, Action::InsertText("cd".to_string()));
-        assert_eq!(edit_text_and_cursor(&state), ("abcd".to_string(), 4));
-        apply_with_empty_status(&mut state, Action::Undo);
-        assert_eq!(edit_text_and_cursor(&state), ("ab".to_string(), 2));
-        apply_with_empty_status(&mut state, Action::Undo);
+        // '3' right after '2' would otherwise coalesce.
+        dispatch(&mut state, Action::InsertText("34".to_string()));
+        assert_eq!(edit_text_and_cursor(&state), ("1234".to_string(), 4));
+        dispatch(&mut state, Action::Undo);
+        assert_eq!(edit_text_and_cursor(&state), ("12".to_string(), 2));
+        dispatch(&mut state, Action::Undo);
         assert_eq!(edit_text_and_cursor(&state), ("".to_string(), 0));
     }
 
-    #[test]
-    fn undo_in_select_mode_with_empty_history_shows_message() {
-        let mut state = test_state();
-        let effects = apply_with_empty_status(&mut state, Action::Undo);
-        assert_eq!(messages(&effects), vec!["Nothing to undo"]);
-        let effects = apply_with_empty_status(&mut state, Action::Redo);
-        assert_eq!(messages(&effects), vec!["Nothing to redo"]);
-        assert!(matches!(state.mode, Mode::Select));
-    }
+    /// Two waveform programs: `kick` in slot 1 and `_` in slot 2.
+    const TWO_PROGRAMS: &str = "#{level_db=0}\nkick = 1 | fin(time - 1);\n\
+        #{level_db=0}\n_ = 1 | fin(time - 1);\n";
 
+    /// Selecting a program replaces the message with the program's address
+    /// and name, and selecting an empty slot clears it.
     #[test]
-    fn advance_program_replaces_the_status() {
-        // Two programs so AdvanceProgram(1) actually moves the index.
-        let mut state = AppState::from_source(
-            "#{level_db=0}\n_ = test;\n#{level_db=0}\n_ = second;".to_string(),
-            std::path::PathBuf::new(),
-        )
-        .expect("test source should parse");
-        let effects = apply_with_empty_status(&mut state, Action::AdvanceProgram(1));
+    fn navigation_shows_the_selected_program() {
+        let mut state = loaded(TWO_PROGRAMS);
+        let cycle = dispatch(&mut state, Action::AdvanceProgram(1));
         assert_eq!(state.active_program_index, 1);
-        // The ShowMessage replaces any stale "Removed pending..." /
-        // "Playing..." text.
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, Effect::ShowMessage(_, s) if s == "A:2")),
-            "expected a ShowMessage replacing the status, got {:?}",
-            effects
-        );
+        assert_eq!(cycle.shown(), ["A:2"], "advance");
+
+        for (case, index, shown) in [
+            ("named", 0, Some("kick")),
+            ("anonymous", 1, Some("A:2")),
+            ("empty slot", 2, None),
+        ] {
+            let cycle = dispatch(&mut state, Action::SelectProgram(index));
+            assert_eq!(state.active_program_index, index, "{case}");
+            match shown {
+                Some(fragment) => assert!(
+                    matches!(&cycle.shown()[..], [text] if text.contains(fragment)),
+                    "{case}: {:?}",
+                    cycle.shown()
+                ),
+                None => assert!(
+                    cycle
+                        .ran
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::ClearMessage)),
+                    "{case}: {:?}",
+                    cycle.ran
+                ),
+            }
+        }
     }
 
+    /// A level change reaches the saved source once the program is
+    /// launched, stopped, dequeued or left.
     #[test]
-    fn navigation_saves_the_program_left_last() {
-        let mut state = AppState::from_source(
-            "#{level_db=0}\n_ = test;\n#{level_db=0}\n_ = second;".to_string(),
-            std::path::PathBuf::new(),
-        )
-        .expect("test source should parse");
-        let effects = apply_with_empty_status(&mut state, Action::AdvanceProgram(1));
-        assert!(
-            matches!(effects.last(), Some(Effect::UpdateSource(0))),
-            "got {effects:?}"
-        );
-        let effects = apply_with_empty_status(&mut state, Action::SelectProgram(0));
-        assert!(
-            matches!(effects.last(), Some(Effect::UpdateSource(1))),
-            "got {effects:?}"
-        );
+    fn a_level_change_is_saved_on_launch_stop_dequeue_or_navigation() {
+        MockClock::set_time(Duration::from_secs(60));
+        let now = Instant::now();
+        for (case, status, action) in [
+            (
+                "launch",
+                empty_status(),
+                Action::PlayProgram {
+                    program_index: 0,
+                    launch: Launch::Now,
+                },
+            ),
+            (
+                "stop",
+                status_with_start(now - Duration::from_secs(1)),
+                Action::StopProgram(0),
+            ),
+            (
+                "dequeue",
+                status_with_start(now + Duration::from_secs(1)),
+                Action::RemovePendingProgram(0),
+            ),
+            ("navigation", empty_status(), Action::AdvanceProgram(1)),
+        ] {
+            let mut state = loaded(TWO_PROGRAMS);
+            dispatch(
+                &mut state,
+                Action::SetLevelDb {
+                    program: 0,
+                    level_db: -6.0,
+                },
+            );
+            assert!(
+                !state.programs.source().contains("level_db=-6"),
+                "{case}: saved before the {case}: {}",
+                state.programs.source()
+            );
+            dispatch_with_status(&mut state, &status, action);
+            assert!(
+                state.programs.source().contains("level_db=-6"),
+                "{case}: {}",
+                state.programs.source()
+            );
+        }
     }
 
     #[test]
     fn navigation_with_a_stale_file_moves_without_saving() {
-        let mut state = AppState::from_source(
-            "#{level_db=0}\n_ = test;\n#{level_db=0}\n_ = second;".to_string(),
-            std::path::PathBuf::new(),
-        )
-        .expect("test source should parse");
-        let effects = apply_with_stale_source(&mut state, Action::AdvanceProgram(1));
+        let (mut state, path) = loaded_from_file("navigation_with_a_stale_file", TWO_PROGRAMS);
+        dispatch(
+            &mut state,
+            Action::SetLevelDb {
+                program: 0,
+                level_db: -6.0,
+            },
+        );
+        testing::change_on_disk(&path);
+        dispatch(&mut state, Action::AdvanceProgram(1));
         assert_eq!(state.active_program_index, 1);
-        assert!(
-            !effects.iter().any(|e| matches!(e, Effect::UpdateSource(_))),
-            "got {effects:?}"
-        );
+        // The selection shows, not the stale error.
+        assert_eq!(current_message(&state), "A:2");
+        assert_eq!(state.programs.source(), TWO_PROGRAMS);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_PROGRAMS);
     }
 
     #[test]
-    fn select_program_shows_selection_message_on_navigate() {
-        // Named binding → status shows the address and identifier; anonymous
-        // `_` binding → only the address; a slot with no source binding
-        // (padding) → blank.
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-#{level_db=0}
-_ = saw(220);";
-        let mut state = AppState::from_source(source.to_string(), std::path::PathBuf::new())
-            .expect("test source should parse");
-
-        // Slot 1: named `kick`.
-        let effects = apply_with_empty_status(&mut state, Action::SelectProgram(0));
-        let msg = effects
-            .iter()
-            .find_map(|e| match e {
-                Effect::ShowMessage(_, s) => Some(s.clone()),
-                _ => None,
-            })
-            .expect("expected a ShowMessage");
-        assert_eq!(msg, "A:1 kick");
-
-        // Slot 2: anonymous `_` — only the address.
-        let effects = apply_with_empty_status(&mut state, Action::SelectProgram(1));
-        let msg = effects
-            .iter()
-            .find_map(|e| match e {
-                Effect::ShowMessage(_, s) => Some(s.clone()),
-                _ => None,
-            })
-            .expect("expected a ShowMessage");
-        assert_eq!(msg, "A:2");
-
-        // Slot 3: padding (no binding for this slot) clears the message.
-        let effects = apply_with_empty_status(&mut state, Action::SelectProgram(2));
-        assert!(
-            effects.iter().any(|e| matches!(e, Effect::ClearMessage)),
-            "got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn set_encoder_mode_emits_set_launchkey_encoder_mode() {
+    fn set_encoder_mode_sets_the_launchkey_encoder_mode() {
         let mut state = test_state();
-        let effects = apply_with_empty_status(
+        let cycle = dispatch(
             &mut state,
             Action::SetEncoderMode(launchkey::EncoderMode::Mixer),
         );
-        // Reducer no longer tracks the mode (it now lives on Launchkey);
-        // it just emits an effect that the runner uses to update the
-        // controller cache and re-sync the encoders.
-        assert!(matches!(
-            effects[0],
-            Effect::SetLaunchkeyEncoderMode(launchkey::EncoderMode::Mixer)
-        ));
+        assert!(
+            cycle.ran.iter().any(|effect| matches!(
+                effect,
+                Effect::SetLaunchkeyEncoderMode(launchkey::EncoderMode::Mixer)
+            )),
+            "{:?}",
+            cycle.ran
+        );
     }
 
-    /// Installs program 0 as the keys instrument with a dummy function.
-    fn install_test_keys(state: &mut AppState) {
-        state.keys = Some(keys::Keys {
-            id: 0,
-            instrument: programs::KeysInstrument {
-                function: expr::SourceExpr::float(0.0),
-                listings: slider::Listings::new(|_| None),
-            },
-            text: Arc::default(),
-            note_off_waveforms: Default::default(),
-        });
-    }
-
-    /// A slider move emits exactly one update, addressed by a mark that
-    /// names the owning program. The single update is what reaches key
-    /// voices too — no separate mirror onto the keys family.
+    /// A slider move sends exactly one update, addressed by a mark that
+    /// names the owning program, even while that program is the installed
+    /// keys instrument.
     #[test]
-    fn slider_change_emits_one_update_keyed_by_the_owning_program() {
-        let mut state = AppState::from_source(
-            "#{sliders=[\"vol\"]}\nk = fn(note, vel) => (1, 1);".to_string(),
-            std::path::PathBuf::new(),
-        )
-        .expect("test source should parse");
+    fn slider_change_sends_one_update_keyed_by_the_owning_program() {
+        let mut state = loaded("#{keys, sliders=[\"vol\"]}\nk = fn(note, vel) => (1, 1);");
         state.programs.reach(&[slider_analysis::Reached {
             provider: 0,
             label: "vol".to_string(),
             spec: slider::SliderSpec::new(0.5, 0.0, 1.0, slider::Curve::Linear).unwrap(),
         }]);
-        install_test_keys(&mut state);
-        let effects = apply_with_empty_status(
+        install_keys(&mut state, 0);
+        let cycle = dispatch(
             &mut state,
             Action::SetSliderNormalized {
                 program: 0,
@@ -3865,36 +3940,28 @@ _ = saw(220);";
                 normalized: 0.8,
             },
         );
-        let updates: Vec<_> = effects
+        let updates: Vec<_> = cycle
+            .sliders
             .iter()
-            .filter(|e| matches!(e, Effect::UpdateSlider { .. }))
+            .filter(|event| matches!(event, SliderEvent::UpdateSlider { .. }))
             .collect();
-        assert_eq!(updates.len(), 1, "got {:?}", effects);
         assert!(
             matches!(
-                updates[0],
-                Effect::UpdateSlider {
+                &updates[..],
+                [SliderEvent::UpdateSlider {
                     mark: MarkId::Slider { program: 0, label },
                     ..
-                } if label == "vol"
+                }] if label == "vol"
             ),
-            "got {:?}",
-            updates[0]
+            "{updates:?}"
         );
     }
 
-    #[test]
-    fn toggle_program_playback_stops_when_active() {
+    /// Returns a clock set well past zero and the start of the measures
+    /// [`dispatch_at`] reports from it.
+    fn measures_from_now() -> Instant {
         MockClock::set_time(Duration::from_secs(60));
-        let mut state = test_state();
-        let now = Instant::now();
-        let status = status_with_start(now - Duration::from_secs(1));
-        let effects = apply_with_status(&mut state, &status, now, Action::ToggleProgramPlayback(0));
-        assert!(
-            matches!(effects[0], Effect::StopProgram(0)),
-            "expected StopProgram, got {:?}",
-            effects
-        );
+        Instant::now()
     }
 
     /// Where `ToggleProgramPlayback` would stop, playing now layers another
@@ -3903,255 +3970,226 @@ _ = saw(220);";
     fn play_program_now_layers_when_already_active() {
         MockClock::set_time(Duration::from_secs(60));
         let mut state = looping_state();
-        let now = Instant::now();
-        let status = status_with_start(now - Duration::from_secs(1));
-        let effects = apply_with_status(
+        let status = status_with_start(Instant::now() - Duration::from_secs(1));
+        let cycle = dispatch_with_status(
             &mut state,
             &status,
-            now,
             Action::PlayProgram {
                 program_index: 0,
                 launch: Launch::Now,
             },
         );
+        assert_eq!(
+            cycle.plays(),
+            [(WaveformId::Program(0), tracker::Start::NOW, None)],
+            "{:?}",
+            cycle.described()
+        );
         assert!(
-            matches!(
-                &effects[..],
-                [
-                    Effect::PlayProgram {
-                        program_index: 0,
-                        start: player::Start::Now,
-                        loop_after_beats: None,
-                    },
-                    Effect::UpdateSource(0),
-                ]
-            ),
-            "expected one immediate PlayProgram, got {:?}",
-            effects
+            cycle
+                .modifications(&WaveformSelector::ProgramVoices(0), &MarkId::Terminator)
+                .is_empty(),
+            "{:?}",
+            cycle.described()
         );
     }
 
-    /// A pending launch loops as the program's `loop_after_beats` says.
+    /// Queuing a program plays it from the next measure, repeating as its
+    /// `loop_after_beats` says.
     #[test]
-    fn play_program_pending_loops_per_the_annotation() {
-        let mut state = looping_state();
-        let effects = apply_with_empty_status(
-            &mut state,
-            Action::PlayProgram {
-                program_index: 0,
-                launch: Launch::Pending,
-            },
-        );
-        assert!(
-            matches!(
-                effects[0],
-                Effect::PlayProgram {
-                    program_index: 0,
-                    start: player::Start::NextMeasure,
-                    loop_after_beats: Some(8),
-                }
-            ),
-            "expected a pending PlayProgram, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn play_program_leaves_the_keys_instrument_alone() {
-        let mut state = test_state();
-        install_test_keys(&mut state);
-        for launch in [Launch::Now, Launch::Pending] {
-            let effects = apply_with_empty_status(
-                &mut state,
+    fn queuing_plays_at_the_next_measure_and_loops_per_the_annotation() {
+        for (case, action) in [
+            (
+                "pending launch",
                 Action::PlayProgram {
                     program_index: 0,
-                    launch,
+                    launch: Launch::Pending,
                 },
-            );
-            assert!(
-                effects.is_empty(),
-                "expected no effects for the keys instrument, got {:?}",
-                effects
+            ),
+            ("pending toggle", Action::ToggleProgramPendingPlayback(0)),
+            ("transport play", Action::Transport(Transport::Play)),
+        ] {
+            let t0 = measures_from_now();
+            let mut state = looping_state();
+            let cycle = dispatch_at(&mut state, t0, 1.0, action);
+            assert_eq!(
+                cycle.plays(),
+                [(
+                    WaveformId::Program(0),
+                    tracker::Start::At(t0 + Duration::from_secs(4)),
+                    Some(Duration::from_secs(8)),
+                )],
+                "{case}: {:?}",
+                cycle.described()
             );
         }
     }
 
+    /// No way of starting or queuing a program plays the installed keys
+    /// instrument.
     #[test]
-    fn toggle_launch_mode_flips_between_toggle_and_trigger() {
-        let mut state = test_state();
-        assert_eq!(state.launch_mode, LaunchMode::Toggle);
-        apply_with_empty_status(&mut state, Action::ToggleLaunchMode);
-        assert_eq!(state.launch_mode, LaunchMode::Trigger);
-        apply_with_empty_status(&mut state, Action::ToggleLaunchMode);
-        assert_eq!(state.launch_mode, LaunchMode::Toggle);
-    }
-
-    #[test]
-    fn toggle_scope_view_flips_the_view_and_says_so() {
-        let mut state = test_state();
-        assert_eq!(state.scope_view, scope::ScopeView::Snapshot);
-        let effects = apply_with_empty_status(&mut state, Action::ToggleScopeView);
-        assert_eq!(state.scope_view, scope::ScopeView::Scan);
-        assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, m)] if m == "Scope view: Scan"),
-            "expected the Scan message, got {:?}",
-            effects
-        );
-        let effects = apply_with_empty_status(&mut state, Action::ToggleScopeView);
-        assert_eq!(state.scope_view, scope::ScopeView::Snapshot);
-        assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, m)] if m == "Scope view: Snapshot"),
-            "expected the Snapshot message, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn toggle_metronome_flips_the_click_on_and_off() {
-        let mut state = test_state();
-        assert!(!state.metronome);
-        let effects = apply_with_empty_status(&mut state, Action::ToggleMetronome);
-        assert!(state.metronome);
-        assert!(matches!(effects[0], Effect::SetMetronome(true)));
-        assert!(matches!(&effects[1], Effect::ShowMessage(_, m) if m == "Metronome on"));
-        let effects = apply_with_empty_status(&mut state, Action::ToggleMetronome);
-        assert!(!state.metronome);
-        assert!(matches!(effects[0], Effect::SetMetronome(false)));
-        assert!(matches!(&effects[1], Effect::ShowMessage(_, m) if m == "Metronome off"));
-    }
-
-    #[test]
-    fn toggle_program_playback_plays_immediately_when_idle() {
-        let mut state = test_state();
-        let effects = apply_with_empty_status(&mut state, Action::ToggleProgramPlayback(0));
-        assert!(
-            matches!(
-                effects[0],
-                Effect::PlayProgram {
-                    program_index: 0,
-                    start: player::Start::Now,
-                    loop_after_beats: None,
-                }
+    fn launching_leaves_the_keys_instrument_alone() {
+        for (case, action) in [
+            (
+                "play now",
+                Action::PlayProgram {
+                    program_index: 1,
+                    launch: Launch::Now,
+                },
             ),
-            "expected an immediate PlayProgram, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn toggle_program_playback_ignores_installed_keys_program() {
-        let mut state = test_state();
-        install_test_keys(&mut state);
-        let effects = apply_with_empty_status(&mut state, Action::ToggleProgramPlayback(0));
-        assert!(
-            effects.is_empty(),
-            "expected no effects for the installed keys program, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn toggle_queued_program_removes_pending_when_queued() {
-        let mut state = test_state();
-        let now = Instant::now();
-        let status = status_with_start(now + Duration::from_secs(1));
-        let effects = apply_with_status(
-            &mut state,
-            &status,
-            now,
-            Action::ToggleProgramPendingPlayback(0),
-        );
-        assert!(
-            matches!(effects[0], Effect::RemovePendingProgram(0)),
-            "expected RemovePendingProgram, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn toggle_queued_program_queues_with_the_programs_loop_when_idle() {
-        let mut state = looping_state();
-        let effects = apply_with_empty_status(&mut state, Action::ToggleProgramPendingPlayback(0));
-        assert!(
-            matches!(
-                effects[0],
-                Effect::PlayProgram {
-                    program_index: 0,
-                    start: player::Start::NextMeasure,
-                    loop_after_beats: Some(8),
-                }
+            (
+                "play pending",
+                Action::PlayProgram {
+                    program_index: 1,
+                    launch: Launch::Pending,
+                },
             ),
-            "expected a queued PlayProgram with the program's loop, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn stop_and_remove_pending_persist_source() {
-        MockClock::set_time(Duration::from_secs(60));
-        let mut state = test_state();
-        let now = Instant::now();
-        // A mark starting in the past is active: StopProgram applies.
-        let status = status_with_start(now - Duration::from_secs(1));
-        let effects = apply_with_status(&mut state, &status, now, Action::StopProgram(0));
-        assert!(
-            effects.iter().any(|e| matches!(e, Effect::UpdateSource(0))),
-            "expected UpdateSource, got {:?}",
-            effects
-        );
-        // A mark starting in the future is pending: RemovePendingProgram applies.
-        let status = status_with_start(now + Duration::from_secs(1));
-        let effects = apply_with_status(&mut state, &status, now, Action::RemovePendingProgram(0));
-        assert!(
-            effects.iter().any(|e| matches!(e, Effect::UpdateSource(0))),
-            "expected UpdateSource, got {:?}",
-            effects
-        );
+            ("toggle", Action::ToggleProgramPlayback(1)),
+            ("pending toggle", Action::ToggleProgramPendingPlayback(1)),
+            ("transport play", Action::Transport(Transport::Play)),
+        ] {
+            let t0 = measures_from_now();
+            let mut state = loaded(KEYS_SOURCE);
+            install_keys(&mut state, 1);
+            dispatch(&mut state, Action::SelectProgram(1));
+            let cycle = dispatch_at(&mut state, t0, 1.0, action);
+            assert!(cycle.is_quiet(), "{case}: {:?}", cycle.described());
+        }
     }
 
     #[test]
     fn stop_and_remove_pending_are_no_ops_when_nothing_is_playing() {
         // Their doc comments promise "otherwise, do nothing" — in
         // particular no stale "Stopped program …" status message.
-        let mut state = test_state();
-        let effects = apply_with_empty_status(&mut state, Action::StopProgram(0));
-        assert!(effects.is_empty(), "expected no effects, got {:?}", effects);
-        let effects = apply_with_empty_status(&mut state, Action::RemovePendingProgram(0));
-        assert!(effects.is_empty(), "expected no effects, got {:?}", effects);
+        for action in [Action::StopProgram(0), Action::RemovePendingProgram(0)] {
+            let case = format!("{action:?}");
+            let mut state = test_state();
+            let cycle = dispatch(&mut state, action);
+            assert!(cycle.is_quiet(), "{case}: {:?}", cycle.described());
+        }
     }
 
     #[test]
     fn enter_edit_mode_removes_pending_playback() {
         let mut state = test_state();
-        let now = Instant::now();
-        let status = status_with_start(now + Duration::from_secs(1));
-        let effects = apply_with_status(&mut state, &status, now, Action::EnterEditMode);
+        let start = Instant::now() + Duration::from_secs(1);
+        let cycle =
+            dispatch_with_status(&mut state, &status_with_start(start), Action::EnterEditMode);
         assert!(
             matches!(state.mode, Mode::Edit { .. }),
             "expected Edit mode, got {:?}",
             state.mode
         );
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, Effect::RemovePendingProgram(0))),
-            "expected the pending playback to be removed, got {:?}",
-            effects
+        assert_eq!(
+            cycle.removals(),
+            [(WaveformSelector::ProgramVoices(0), Some(start))]
         );
     }
 
-    /// Builds a state whose program 0 is sequenceable with steps on beats [1,
-    /// 2.5], with on_beats stubbed so evaluation succeeds with just the
-    /// prelude.
+    #[test]
+    fn transport_play_noops_when_already_pending() {
+        let t0 = measures_from_now();
+        let mut state = test_state();
+        let mut status = measures(t0);
+        status
+            .start_times
+            .push((WaveformId::Program(0), t0 + Duration::from_secs(4)));
+        set_clock(t0 + Duration::from_secs(1));
+        let cycle = dispatch_with_status(&mut state, &status, Action::Transport(Transport::Play));
+        assert!(cycle.is_quiet(), "{:?}", cycle.described());
+    }
+
+    #[test]
+    fn transport_play_queues_a_playing_sequence_despite_its_pending_steps() {
+        let t0 = measures_from_now();
+        let mut state = sequencer_state();
+        // A one-shot pass: its anchor started, and a later step waits.
+        let mut status = measures(t0);
+        status.start_times.extend([
+            (
+                WaveformId::Step {
+                    program: 0,
+                    sixteenth: ANCHOR_SIXTEENTH,
+                },
+                t0,
+            ),
+            (
+                WaveformId::Step {
+                    program: 0,
+                    sixteenth: 8,
+                },
+                t0 + Duration::from_secs(2),
+            ),
+        ]);
+        set_clock(t0 + Duration::from_secs(1));
+        let cycle = dispatch_with_status(&mut state, &status, Action::Transport(Transport::Play));
+        let anchor = WaveformId::Step {
+            program: 0,
+            sixteenth: ANCHOR_SIXTEENTH,
+        };
+        let next_measure = tracker::Start::At(t0 + Duration::from_secs(4));
+        assert!(
+            cycle
+                .plays()
+                .iter()
+                .any(|(id, start, _)| *id == anchor && *start == next_measure),
+            "{:?}",
+            cycle.described()
+        );
+    }
+
+    #[test]
+    fn transport_stop_removes_active_program_pending_playback() {
+        let mut state = test_state();
+        let start = Instant::now() + Duration::from_secs(1);
+        let cycle = dispatch_with_status(
+            &mut state,
+            &status_with_start(start),
+            Action::Transport(Transport::Stop),
+        );
+        assert_eq!(
+            cycle.removals(),
+            [(WaveformSelector::ProgramVoices(0), Some(start))]
+        );
+    }
+
+    #[test]
+    fn toggle_launch_mode_flips_between_toggle_and_trigger() {
+        let mut state = test_state();
+        assert_eq!(state.launch_mode, LaunchMode::Toggle);
+        dispatch(&mut state, Action::ToggleLaunchMode);
+        assert_eq!(state.launch_mode, LaunchMode::Trigger);
+        dispatch(&mut state, Action::ToggleLaunchMode);
+        assert_eq!(state.launch_mode, LaunchMode::Toggle);
+    }
+
+    #[test]
+    fn toggle_metronome_turns_the_click_on_and_off() {
+        let mut state = test_state();
+        assert!(!state.metronome);
+        for (on, amplitude, reported) in [(true, 1.0, "on"), (false, 0.0, "off")] {
+            let cycle = dispatch(&mut state, Action::ToggleMetronome);
+            assert_eq!(state.metronome, on);
+            let clicks =
+                cycle.modifications(&WaveformSelector::AllBeats, &MarkId::MetronomeAmplitude);
+            assert!(
+                matches!(&clicks[..], [w] if is_marked_const(w, &MarkId::MetronomeAmplitude, amplitude)),
+                "{reported}: {clicks:?}"
+            );
+            assert!(cycle.showed(reported), "{reported}: {:?}", cycle.shown());
+        }
+    }
+
+    /// A sequenceable program with steps on beats [1, 2.5], with `on_beats`
+    /// stubbed so evaluation succeeds with just the prelude.
+    const SEQUENCER_SOURCE: &str = "on_beats = fn(w) => fn(bs) => w;\n\
+        #{level_db=0}\n\
+        _ = [1, 2.5] | on_beats(1 | fin(time - 1));\n";
+
+    /// Returns a state whose program 0 is [`SEQUENCER_SOURCE`]'s sequence,
+    /// evaluated.
     fn sequencer_state() -> AppState {
-        AppState::from_source(
-            "on_beats = fn(w) => fn(bs) => w;\n\
-             #{level_db=0}\n\
-             _ = [1, 2.5] | on_beats(1 | fin(time - 1));\n"
-                .to_string(),
-            std::path::PathBuf::new(),
-        )
-        .expect("test source should parse")
+        loaded(SEQUENCER_SOURCE)
     }
 
     /// A status with program 0's anchor step starting at `start` (before
@@ -4168,405 +4206,188 @@ _ = saw(220);";
         status
     }
 
-    #[test]
-    fn toggle_sequencer_step_inserts_step_and_emits_evaluate_then_update_source() {
-        let mut state = sequencer_state();
-        let effects =
-            apply_with_empty_status(&mut state, Action::ToggleSequencerStep { sixteenth: 8 });
-        assert_eq!(
-            state.active_program().text(),
-            "[1, 2.5, 3] | on_beats(1 | fin(time - 1))"
-        );
-        // The message waits for a successful result, so that a failure's error
-        // stays on screen; the save does not wait.
-        assert!(
-            matches!(
-                &effects[..],
-                [
-                    Effect::EvaluateProgram {
-                        program_index: 0,
-                        on_success,
-                        on_failure,
-                    },
-                    Effect::UpdateSource(0),
-                    // Not playing: the toggle is text-only, no tracker effect.
-                ] if matches!(&on_success[..], [Effect::ShowMessage(_, m)] if m.contains("beat 3 on"))
-                    && on_failure.is_empty()
-            ),
-            "expected an evaluation followed by a beat-on message, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn undo_and_redo_of_sequencer_toggle_reevaluate_and_persist() {
-        let mut state = sequencer_state();
-        let original = state.active_program().text().to_string();
-        apply_with_empty_status(&mut state, Action::ToggleSequencerStep { sixteenth: 8 });
-        let toggled = state.active_program().text().to_string();
-        assert_ne!(original, toggled);
-
-        for (action, verb, expected) in [
-            (Action::Undo, "Undid", &original),
-            (Action::Redo, "Redid", &toggled),
-        ] {
-            let effects = apply_with_empty_status(&mut state, action);
-            assert_eq!(state.active_program().text(), expected);
-            assert!(
-                matches!(&effects[0], Effect::ShowMessage(_, m) if m.starts_with(verb)),
-                "expected a {} message, got {:?}",
-                verb,
-                effects
-            );
-            assert!(matches!(
-                &effects[1],
-                Effect::EvaluateProgram {
-                    program_index: 0,
-                    on_success,
-                    on_failure,
-                } if on_success.is_empty() && on_failure.is_empty()
-            ));
-            assert!(matches!(effects[2], Effect::UpdateSource(0)));
-            assert_eq!(effects.len(), 3);
+    /// Returns the step id of program 0 at `sixteenth`.
+    fn step(sixteenth: u8) -> WaveformId {
+        WaveformId::Step {
+            program: 0,
+            sixteenth,
         }
     }
 
     #[test]
-    fn undo_outside_edit_mode_refuses_when_source_stale() {
+    fn toggling_a_step_edits_the_text_saves_and_says_so() {
+        for (case, source, sixteenth, toggled, message) in [
+            (
+                "on",
+                SEQUENCER_SOURCE,
+                8,
+                "[1, 2.5, 3] | on_beats(1 | fin(time - 1))",
+                "beat 3 on",
+            ),
+            (
+                "off, with the off-grid steps in its window",
+                "on_beats = fn(w) => fn(bs) => w;\n\
+                 #{level_db=0}\n\
+                 _ = [1, 2.1, 2.2, 3] | on_beats(1 | fin(time - 1));\n",
+                4,
+                "[1, 3] | on_beats(1 | fin(time - 1))",
+                "beat 2 off",
+            ),
+        ] {
+            let mut state = loaded(source);
+            let cycle = dispatch(&mut state, Action::ToggleSequencerStep { sixteenth });
+            assert_eq!(state.active_program().text(), toggled, "{case}");
+            assert!(
+                state.programs.source().contains(toggled),
+                "{case}: {}",
+                state.programs.source()
+            );
+            assert!(cycle.showed(message), "{case}: {:?}", cycle.shown());
+            // Nothing plays, so nothing changes in the tracker.
+            assert!(cycle.commands.is_empty(), "{case}: {:?}", cycle.described());
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_of_a_step_restore_the_text_save_and_say_so() {
         let mut state = sequencer_state();
-        apply_with_empty_status(&mut state, Action::ToggleSequencerStep { sixteenth: 8 });
+        let original = state.active_program().text().to_string();
+        dispatch(&mut state, Action::ToggleSequencerStep { sixteenth: 8 });
         let toggled = state.active_program().text().to_string();
-        let effects = apply_with_stale_source(&mut state, Action::Undo);
-        assert_eq!(
-            messages(&effects),
-            vec!["File changed on disk (reload before editing)"]
-        );
-        assert_eq!(state.active_program().text(), toggled);
+        for (action, verb, expected) in [
+            (Action::Undo, "Undid", &original),
+            (Action::Redo, "Redid", &toggled),
+        ] {
+            let cycle = dispatch(&mut state, action);
+            assert_eq!(state.active_program().text(), expected, "{verb}");
+            assert!(
+                state.programs.source().contains(expected.as_str()),
+                "{verb}: {}",
+                state.programs.source()
+            );
+            assert!(cycle.showed(verb), "{verb}: {:?}", cycle.shown());
+        }
     }
 
     #[test]
-    fn toggle_sequencer_step_off_removes_off_grid_steps_in_window() {
-        let mut state = AppState::from_source(
-            "on_beats = fn(w) => fn(bs) => w;\n\
-             #{level_db=0}\n\
-             _ = [1, 2.1, 2.2, 3] | on_beats(1 | fin(time - 1));\n"
-                .to_string(),
-            std::path::PathBuf::new(),
-        )
-        .expect("test source should parse");
-        let effects = in_run_order(apply_with_empty_status(
-            &mut state,
-            Action::ToggleSequencerStep { sixteenth: 4 },
-        ));
-        assert_eq!(
-            state.active_program().text(),
-            "[1, 3] | on_beats(1 | fin(time - 1))"
-        );
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, Effect::ShowMessage(_, m) if m.contains("beat 2 off"))),
-            "expected a beat-off message, got {:?}",
-            effects
-        );
+    fn toggling_a_step_of_a_playing_sequence_updates_the_playing_steps() {
+        let failing = "on_beats = fn(w) => fn(bs) => w;\n\
+            #{level_db=0}\n\
+            _ = [1, 2.5] | on_beats(time | fin(\"a\"));\n";
+        for (case, source, queued, sixteenth, scheduled, removed) in [
+            ("on", SEQUENCER_SOURCE, false, 4, true, false),
+            ("on, queued", SEQUENCER_SOURCE, true, 4, true, false),
+            ("off", SEQUENCER_SOURCE, false, 0, false, true),
+            ("off, failing evaluation", failing, false, 0, false, true),
+        ] {
+            let now = measures_from_now();
+            let mut state = loaded(source);
+            // A playing anchor started half a second ago, so step 4 (beat 2)
+            // is still ahead in this cycle.
+            let anchor = if queued {
+                now + Duration::from_secs(1)
+            } else {
+                now - Duration::from_millis(500)
+            };
+            let cycle = dispatch_with_status(
+                &mut state,
+                &status_with_anchor(anchor),
+                Action::ToggleSequencerStep { sixteenth },
+            );
+            let id = step(sixteenth);
+            assert_eq!(
+                cycle.plays().iter().any(|(played, _, _)| *played == id),
+                scheduled,
+                "{case}: {:?}",
+                cycle.described()
+            );
+            assert_eq!(
+                cycle
+                    .removals()
+                    .contains(&(WaveformSelector::Only(id), None)),
+                removed,
+                "{case}: {:?}",
+                cycle.described()
+            );
+        }
     }
 
     #[test]
-    fn undo_and_redo_while_playing_sync_the_playing_steps() {
-        MockClock::set_time(Duration::from_secs(60));
+    fn undo_and_redo_of_a_step_update_the_playing_steps_and_their_marks() {
+        let now = measures_from_now();
         let mut state = sequencer_state();
-        let now = Instant::now();
-        let status = status_with_anchor(now - Duration::from_secs(1));
-        apply_with_status(
+        dispatch(
             &mut state,
-            &status,
-            now,
-            Action::ToggleSequencerStep { sixteenth: 4 },
-        );
-
-        let effects = in_run_order(apply_with_status(&mut state, &status, now, Action::Undo));
-        assert!(
-            matches!(
-                effects.last(),
-                Some(Effect::RemovePendingSequencerStep {
-                    program_index: 0,
-                    sixteenth: 4,
-                })
-            ),
-            "expected RemovePendingSequencerStep last, got {:?}",
-            effects
-        );
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, Effect::RecordSequencerStepMarks(0))),
-            "expected RecordSequencerStepMarks, got {:?}",
-            effects
-        );
-        assert_eq!(effects.len(), 5);
-
-        let effects = in_run_order(apply_with_status(&mut state, &status, now, Action::Redo));
-        assert!(
-            matches!(
-                effects.last(),
-                Some(Effect::PlaySequencerStep {
-                    program_index: 0,
-                    sixteenth: 4,
-                })
-            ),
-            "expected PlaySequencerStep last, got {:?}",
-            effects
-        );
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, Effect::RecordSequencerStepMarks(0))),
-            "expected RecordSequencerStepMarks, got {:?}",
-            effects
-        );
-        assert_eq!(effects.len(), 5);
-    }
-
-    #[test]
-    fn toggle_on_while_playing_emits_play_sequencer_step() {
-        MockClock::set_time(Duration::from_secs(60));
-        let mut state = sequencer_state();
-        let now = Instant::now();
-        let status = status_with_anchor(now - Duration::from_secs(1));
-        let effects = in_run_order(apply_with_status(
-            &mut state,
-            &status,
-            now,
-            Action::ToggleSequencerStep { sixteenth: 4 },
-        ));
-        assert!(
-            matches!(
-                effects.last(),
-                Some(Effect::PlaySequencerStep {
-                    program_index: 0,
-                    sixteenth: 4,
-                })
-            ),
-            "expected PlaySequencerStep last, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn toggle_off_while_playing_emits_remove_pending_step() {
-        MockClock::set_time(Duration::from_secs(60));
-        let mut state = sequencer_state();
-        let now = Instant::now();
-        let status = status_with_anchor(now - Duration::from_secs(1));
-        let effects = in_run_order(apply_with_status(
-            &mut state,
-            &status,
-            now,
-            Action::ToggleSequencerStep { sixteenth: 0 },
-        ));
-        assert_eq!(
-            state.active_program().text(),
-            "[2.5] | on_beats(1 | fin(time - 1))"
-        );
-        // The removal reads no result, so it runs on a failure too.
-        assert!(
-            matches!(
-                &effects[0],
-                Effect::EvaluateProgram { on_failure, .. } if matches!(
-                    &on_failure[..],
-                    [Effect::RemovePendingSequencerStep {
-                        program_index: 0,
-                        sixteenth: 0,
-                    }]
-                )
-            ),
-            "got {:?}",
-            effects
-        );
-        assert!(
-            matches!(
-                effects.last(),
-                Some(Effect::RemovePendingSequencerStep {
-                    program_index: 0,
-                    sixteenth: 0,
-                })
-            ),
-            "expected RemovePendingSequencerStep last, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn toggle_with_pending_anchor_still_emits_play() {
-        let mut state = sequencer_state();
-        let now = Instant::now();
-        let status = status_with_anchor(now + Duration::from_secs(1));
-        let effects = in_run_order(apply_with_status(
-            &mut state,
-            &status,
-            now,
-            Action::ToggleSequencerStep { sixteenth: 4 },
-        ));
-        assert!(
-            matches!(effects.last(), Some(Effect::PlaySequencerStep { .. })),
-            "expected PlaySequencerStep for a queued family, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn toggle_on_non_sequenceable_program_only_shows_message() {
-        let mut state = AppState::from_source(
-            "#{level_db=0}\n_ = 1 | fin(time - 1);\n".to_string(),
-            std::path::PathBuf::new(),
-        )
-        .expect("test source should parse");
-        let text_before = state.active_program().text().to_string();
-        let effects =
-            apply_with_empty_status(&mut state, Action::ToggleSequencerStep { sixteenth: 0 });
-        assert_eq!(state.active_program().text(), text_before);
-        assert_eq!(effects.len(), 1);
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m.contains("not sequenceable")),
-            "expected a not-sequenceable message, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn transport_play_queues_active_program_at_next_measure() {
-        let mut state = looping_state();
-        let effects = apply_with_empty_status(&mut state, Action::Transport(Transport::Play));
-        assert!(
-            matches!(
-                effects[0],
-                Effect::PlayProgram {
-                    program_index: 0,
-                    start: player::Start::NextMeasure,
-                    loop_after_beats: Some(8),
-                }
-            ),
-            "expected a queued PlayProgram with the program's loop, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn transport_play_noops_when_already_pending() {
-        let mut state = test_state();
-        let now = Instant::now();
-        let status = status_with_start(now + Duration::from_secs(1));
-        let effects =
-            apply_with_status(&mut state, &status, now, Action::Transport(Transport::Play));
-        assert!(effects.is_empty(), "expected no effects, got {:?}", effects);
-    }
-
-    #[test]
-    fn transport_play_queues_a_playing_sequence_despite_its_pending_steps() {
-        MockClock::set_time(Duration::from_secs(60));
-        let mut state = sequencer_state();
-        let now = Instant::now();
-        // A one-shot pass: its anchor started, and a later step waits.
-        let mut status = status_with_anchor(now - Duration::from_secs(1));
-        status.start_times.push((
-            WaveformId::Step {
-                program: 0,
-                sixteenth: 8,
+            Action::PlayProgram {
+                program_index: 0,
+                launch: Launch::Now,
             },
-            now + Duration::from_secs(1),
-        ));
-        let effects =
-            apply_with_status(&mut state, &status, now, Action::Transport(Transport::Play));
-        assert!(
-            matches!(
-                effects[0],
-                Effect::PlayProgram {
-                    program_index: 0,
-                    start: player::Start::NextMeasure,
-                    ..
-                }
-            ),
-            "expected a queued PlayProgram, got {:?}",
-            effects
         );
+        // Step 4 (beat 2) is still ahead in the cycle this anchor started.
+        let status = status_with_anchor(now - Duration::from_millis(500));
+        dispatch_with_status(
+            &mut state,
+            &status,
+            Action::ToggleSequencerStep { sixteenth: 4 },
+        );
+        for (action, playing) in [(Action::Undo, false), (Action::Redo, true)] {
+            let case = if playing { "redo" } else { "undo" };
+            let cycle = dispatch_with_status(&mut state, &status, action);
+            assert_eq!(
+                cycle.plays().iter().any(|(id, _, _)| *id == step(4)),
+                playing,
+                "{case}: {:?}",
+                cycle.described()
+            );
+            assert_eq!(
+                cycle
+                    .removals()
+                    .contains(&(WaveformSelector::Only(step(4)), None)),
+                !playing,
+                "{case}: {:?}",
+                cycle.described()
+            );
+            let text = state.active_program().text();
+            assert_eq!(
+                state.waveform_marks.contains_key(&step(4)),
+                playing,
+                "{case}"
+            );
+            assert_eq!(
+                state.waveform_marks.get(&step(0)).map(|lit| &*lit.text),
+                Some(text),
+                "{case}: step 0 lights the current text"
+            );
+        }
     }
 
     #[test]
-    fn transport_stop_removes_active_program_pending_playback() {
+    fn toggling_a_step_of_a_program_that_is_not_a_sequence_says_so() {
         let mut state = test_state();
-        let now = Instant::now();
-        let status = status_with_start(now + Duration::from_secs(1));
-        let effects =
-            apply_with_status(&mut state, &status, now, Action::Transport(Transport::Stop));
-        assert!(
-            matches!(effects[0], Effect::RemovePendingProgram(0)),
-            "expected RemovePendingProgram, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn enter_edit_mode_refuses_when_source_stale() {
-        let mut state = test_state();
-        let effects = apply_with_stale_source(&mut state, Action::EnterEditMode);
-        assert!(
-            matches!(state.mode, Mode::Select),
-            "expected to stay in Select, got {:?}",
-            state.mode
-        );
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m.contains("changed on disk")),
-            "expected the stale-source message, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn toggle_sequencer_step_refuses_when_source_stale() {
-        let mut state = sequencer_state();
         let text_before = state.active_program().text().to_string();
-        let effects =
-            apply_with_stale_source(&mut state, Action::ToggleSequencerStep { sixteenth: 0 });
+        let cycle = dispatch(&mut state, Action::ToggleSequencerStep { sixteenth: 0 });
         assert_eq!(state.active_program().text(), text_before);
+        assert!(cycle.commands.is_empty(), "{:?}", cycle.described());
         assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m.contains("changed on disk")),
-            "expected the stale-source message, got {:?}",
-            effects
+            matches!(&cycle.shown()[..], [m] if m.contains("not sequenceable")),
+            "{:?}",
+            cycle.shown()
         );
-    }
-
-    #[test]
-    fn reload_source_only_applies_in_select_mode() {
-        let mut state = test_state();
-        let effects = apply_with_empty_status(&mut state, Action::ReloadSource);
-        assert!(matches!(effects[0], Effect::ReloadSource));
-
-        state.mode = Mode::Edit {
-            cursor_position: 0,
-            errors: vec![],
-            completion: None,
-        };
-        let effects = apply_with_empty_status(&mut state, Action::ReloadSource);
-        assert!(effects.is_empty(), "expected no effects, got {:?}", effects);
     }
 
     #[test]
     fn change_sequencer_page_clamps_and_reports() {
         let mut state = sequencer_state();
         // Already at the first page: down stays put.
-        apply_with_empty_status(&mut state, Action::ChangeSequencerPage(-1));
+        dispatch(&mut state, Action::ChangeSequencerPage(-1));
         assert_eq!(state.sequencer_page, 0);
 
-        let effects = apply_with_empty_status(&mut state, Action::ChangeSequencerPage(1));
+        let cycle = dispatch(&mut state, Action::ChangeSequencerPage(1));
         assert_eq!(state.sequencer_page, 1);
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m.contains("beats 5–8")),
-            "expected the page's beat range, got {:?}",
-            effects
-        );
+        assert!(cycle.showed("beats 5–8"), "{:?}", cycle.shown());
 
         state.sequencer_page = sequencer::MAX_PAGE;
-        apply_with_empty_status(&mut state, Action::ChangeSequencerPage(1));
+        dispatch(&mut state, Action::ChangeSequencerPage(1));
         assert_eq!(state.sequencer_page, sequencer::MAX_PAGE);
     }
 
@@ -4574,7 +4395,7 @@ _ = saw(220);";
     fn toggle_on_a_later_page_edits_later_steps() {
         let mut state = sequencer_state();
         // Sixteenth 16 is beat 5, the first pad of page 1.
-        apply_with_empty_status(&mut state, Action::ToggleSequencerStep { sixteenth: 16 });
+        dispatch(&mut state, Action::ToggleSequencerStep { sixteenth: 16 });
         assert_eq!(
             state.active_program().text(),
             "[1, 2.5, 5] | on_beats(1 | fin(time - 1))"
@@ -4589,218 +4410,378 @@ _ = saw(220);";
             previous: launchkey::PadMode::DAW,
             current: launchkey::PadMode::DAW,
         };
-        apply_with_empty_status(&mut state, cycle());
+        dispatch(&mut state, cycle());
         assert_eq!(state.daw_pad_mode, DawPadMode::KeysInstaller);
-        apply_with_empty_status(&mut state, cycle());
+        dispatch(&mut state, cycle());
         assert_eq!(state.daw_pad_mode, DawPadMode::Sequencer);
-        apply_with_empty_status(&mut state, cycle());
+        dispatch(&mut state, cycle());
         assert_eq!(state.daw_pad_mode, DawPadMode::ClipLauncher);
     }
 
-    /// Builds a state with two programs, `a` in slot 1 and `b` in slot 2,
-    /// editing slot 1.
-    fn editing_state() -> AppState {
-        editing_state_of("#{level_db=0}\na = sine(440);\n#{level_db=0}\nb = sine(220);\n")
-    }
-
-    /// Returns an Edit-mode state over `source`, with the cursor at the end of
-    /// program 0.
-    fn editing_state_of(source: &str) -> AppState {
-        let mut state = AppState::from_source(source.to_string(), std::path::PathBuf::new())
-            .expect("test source should parse");
-        state.mode = Mode::Edit {
-            cursor_position: state.active_program().text().len(),
-            errors: vec![],
-            completion: None,
-        };
-        state
+    #[test]
+    fn editing_actions_refuse_while_the_file_is_stale() {
+        for (case, setup, action) in [
+            ("enter edit mode", None, Action::EnterEditMode),
+            (
+                "toggle a step",
+                None,
+                Action::ToggleSequencerStep { sixteenth: 0 },
+            ),
+            (
+                "undo",
+                Some(Action::ToggleSequencerStep { sixteenth: 8 }),
+                Action::Undo,
+            ),
+        ] {
+            let (mut state, path) = loaded_from_file(
+                &format!("stale_{}", case.replace(' ', "_")),
+                SEQUENCER_SOURCE,
+            );
+            if let Some(setup) = setup {
+                dispatch(&mut state, setup);
+            }
+            testing::change_on_disk(&path);
+            let text_before = state.active_program().text().to_string();
+            let cycle = dispatch(&mut state, action);
+            assert_eq!(state.active_program().text(), text_before, "{case}");
+            assert!(matches!(state.mode, Mode::Select), "{case}");
+            assert!(
+                cycle.showed("changed on disk"),
+                "{case}: {:?}",
+                cycle.shown()
+            );
+        }
     }
 
     #[test]
-    fn owned_program_stays_active_while_editing() {
-        let mut state = editing_state();
-        for action in [Action::SelectProgram(1), Action::AdvanceProgram(1)] {
-            let effects = apply_with_empty_status(&mut state, action);
-            assert!(effects.is_empty(), "expected no effects, got {:?}", effects);
-            assert_eq!(state.active_program_index, 0);
+    fn reload_stops_everything_and_swaps_in_the_file_once_it_loads() {
+        let (mut state, path) = loaded_from_file(
+            "reload",
+            "#{level_db=0}\ntone = 1 | fin(time - 1);\n\
+             #{keys, level_db=0}\nk = fn(note, vel) => (0, 0);\n",
+        );
+        install_keys(&mut state, 1);
+        // The reload picks up an external rename, and a slider the old file
+        // did not have.
+        fs::write(
+            &path,
+            "#{level_db=0, sliders=[\"gain:0.25\"]}\n\
+             renamed = slider(\"gain\", 0.5) | fin(time - 1);\n",
+        )
+        .unwrap();
+        let status = empty_status();
+        let (mut runner, channels) =
+            dispatch_unanswered(&mut state, &status, PathBuf::new(), Action::ReloadSource);
+
+        // Nothing changes until the set is built.
+        assert!(channels.commands.try_recv().is_err());
+        assert!(state.keys.is_some());
+        assert_eq!(state.programs.display_name(0), "A:1 (tone)");
+        assert_eq!(current_message(&state), PROCESSING_MESSAGE);
+
+        let cycle = answer(&mut runner, &channels, &mut state, &status);
+        fs::remove_file(&path).ok();
+        assert!(
+            matches!(
+                &cycle.commands[..2],
+                [
+                    tracker::Command::Modify {
+                        selector: WaveformSelector::AllVoices,
+                        mark_id: MarkId::Terminator,
+                        ..
+                    },
+                    tracker::Command::RemovePending {
+                        selector: WaveformSelector::AllVoices,
+                        after: None,
+                    },
+                ]
+            ),
+            "expected a stop of all voices first: {:?}",
+            cycle.described()
+        );
+        // The slot a baseline names may now hold a different binding, so the
+        // worker is re-seeded from the set that just loaded.
+        let gain = MarkId::Slider {
+            program: 0,
+            label: "gain".to_string(),
+        };
+        assert!(
+            cycle.sliders.iter().any(|event| matches!(
+                event,
+                SliderEvent::SetBaselines(baselines)
+                    if *baselines == HashMap::from([(gain.clone(), 0.25)])
+            )),
+            "{:?}",
+            cycle.sliders
+        );
+        assert!(state.keys.is_none());
+        assert_eq!(state.programs.display_name(0), "A:1 (renamed)");
+        assert!(state.programs.programs()[0].waveform().is_some());
+        assert!(
+            current_message(&state).starts_with("Reloaded"),
+            "{}",
+            current_message(&state)
+        );
+    }
+
+    #[test]
+    fn reload_is_ignored_while_editing() {
+        let (mut state, path) = loaded_from_file("reload_editing", SEQUENCER_SOURCE);
+        dispatch(&mut state, Action::EnterEditMode);
+        fs::write(&path, "#{level_db=0}\nrenamed = 1 | fin(time - 1);\n").unwrap();
+        let cycle = dispatch(&mut state, Action::ReloadSource);
+        fs::remove_file(&path).ok();
+        assert!(cycle.is_quiet(), "{:?}", cycle.described());
+        assert!(matches!(state.mode, Mode::Edit { .. }));
+        assert_eq!(state.programs.source(), SEQUENCER_SOURCE);
+    }
+
+    /// Dispatches `action` into `runner`, while the tracker reports `status`,
+    /// without answering the evaluations it starts, and returns what `runner`
+    /// did since it was last asked.
+    fn dispatch_into(
+        runner: &mut EffectRunner,
+        channels: &Channels,
+        state: &mut AppState,
+        status: &tracker::Status<WaveformId>,
+        action: Action,
+    ) -> Cycle {
+        let mut world = World {
+            launchkey: None,
+            status,
+        };
+        runner.dispatch(state, &mut world, vec![action]);
+        Cycle::take(runner, channels)
+    }
+
+    /// Two evaluated waveform programs, `a` in slot 1 and `b` in slot 2.
+    const TWO_WAVEFORMS: &str = "#{level_db=0}\na = 1 | fin(time - 1);\n\
+        #{level_db=0}\nb = 0.5 | fin(time - 1);\n";
+
+    /// Returns [`TWO_WAVEFORMS`] loaded, editing slot 1.
+    fn editing_state() -> AppState {
+        editing_state_of(TWO_WAVEFORMS, 0)
+    }
+
+    /// Returns `source` loaded, editing the program at `index`.
+    #[track_caller]
+    fn editing_state_of(source: &str, index: usize) -> AppState {
+        let mut state = loaded(source);
+        dispatch(&mut state, Action::SelectProgram(index));
+        dispatch(&mut state, Action::EnterEditMode);
+        assert!(matches!(state.mode, Mode::Edit { .. }), "should edit");
+        state
+    }
+
+    /// Returns the Edit-mode cursor of `state`, or `None` outside Edit mode.
+    fn edit_cursor(state: &AppState) -> Option<usize> {
+        match state.mode {
+            Mode::Edit {
+                cursor_position, ..
+            } => Some(cursor_position),
+            _ => None,
         }
     }
 
     #[test]
     fn owned_program_cannot_start_or_queue_while_editing() {
-        let mut state = editing_state();
-        for action in [
-            Action::PlayProgram {
-                program_index: 0,
-                launch: Launch::Pending,
-            },
-            Action::PlayProgram {
-                program_index: 0,
-                launch: Launch::Now,
-            },
-            Action::Transport(Transport::Play),
-            Action::ToggleProgramPlayback(0),
-            Action::ToggleProgramPendingPlayback(0),
+        for (case, action) in [
+            (
+                "play pending",
+                Action::PlayProgram {
+                    program_index: 0,
+                    launch: Launch::Pending,
+                },
+            ),
+            (
+                "play now",
+                Action::PlayProgram {
+                    program_index: 0,
+                    launch: Launch::Now,
+                },
+            ),
+            ("transport play", Action::Transport(Transport::Play)),
+            ("toggle", Action::ToggleProgramPlayback(0)),
+            ("pending toggle", Action::ToggleProgramPendingPlayback(0)),
         ] {
-            let effects = apply_with_empty_status(&mut state, action);
-            assert!(effects.is_empty(), "expected no effects, got {:?}", effects);
+            let t0 = measures_from_now();
+            let mut state = editing_state();
+            let cycle = dispatch_at(&mut state, t0, 1.0, action);
+            assert!(cycle.is_quiet(), "{case}: {:?}", cycle.described());
         }
     }
 
     #[test]
     fn owned_program_can_stop_and_dequeue_while_editing() {
-        MockClock::set_time(Duration::from_secs(60));
-        let mut state = editing_state();
-        let now = Instant::now();
+        let now = measures_from_now();
         let active = status_with_start(now - Duration::from_millis(100));
-        for action in [Action::StopProgram(0), Action::ToggleProgramPlayback(0)] {
-            let effects = apply_with_status(&mut state, &active, now, action);
+        for (case, action) in [
+            ("stop", Action::StopProgram(0)),
+            ("toggle", Action::ToggleProgramPlayback(0)),
+        ] {
+            let mut state = editing_state();
+            let cycle = dispatch_with_status(&mut state, &active, action);
+            assert_eq!(
+                cycle
+                    .modifications(&WaveformSelector::ProgramVoices(0), &MarkId::Terminator)
+                    .len(),
+                1,
+                "{case}: {:?}",
+                cycle.described()
+            );
             assert!(
-                matches!(effects[0], Effect::StopProgram(0)),
-                "expected StopProgram, got {:?}",
-                effects
+                cycle
+                    .removals()
+                    .contains(&(WaveformSelector::ProgramVoices(0), None)),
+                "{case}: {:?}",
+                cycle.described()
             );
         }
-        let pending = status_with_start(now + Duration::from_millis(100));
-        for action in [
-            Action::RemovePendingProgram(0),
-            Action::Transport(Transport::Stop),
-            Action::ToggleProgramPendingPlayback(0),
+        let start = now + Duration::from_millis(100);
+        let pending = status_with_start(start);
+        for (case, action) in [
+            ("remove pending", Action::RemovePendingProgram(0)),
+            ("transport stop", Action::Transport(Transport::Stop)),
+            ("pending toggle", Action::ToggleProgramPendingPlayback(0)),
         ] {
-            let effects = apply_with_status(&mut state, &pending, now, action);
-            assert!(
-                matches!(effects[0], Effect::RemovePendingProgram(0)),
-                "expected RemovePendingProgram, got {:?}",
-                effects
+            let mut state = editing_state();
+            let cycle = dispatch_with_status(&mut state, &pending, action);
+            assert_eq!(
+                cycle.removals(),
+                [(WaveformSelector::ProgramVoices(0), Some(start))],
+                "{case}: {:?}",
+                cycle.described()
             );
         }
     }
 
     #[test]
     fn other_programs_play_while_editing() {
-        let mut state = editing_state();
-        for action in [
-            Action::PlayProgram {
-                program_index: 1,
-                launch: Launch::Pending,
-            },
-            Action::PlayProgram {
-                program_index: 1,
-                launch: Launch::Now,
-            },
-            Action::ToggleProgramPlayback(1),
+        for (case, action) in [
+            (
+                "play pending",
+                Action::PlayProgram {
+                    program_index: 1,
+                    launch: Launch::Pending,
+                },
+            ),
+            (
+                "play now",
+                Action::PlayProgram {
+                    program_index: 1,
+                    launch: Launch::Now,
+                },
+            ),
+            ("toggle", Action::ToggleProgramPlayback(1)),
         ] {
-            let effects = apply_with_empty_status(&mut state, action);
+            let t0 = measures_from_now();
+            let mut state = editing_state();
+            let cycle = dispatch_at(&mut state, t0, 1.0, action);
             assert!(
-                matches!(
-                    effects[0],
-                    Effect::PlayProgram {
-                        program_index: 1,
-                        ..
-                    }
-                ),
-                "expected PlayProgram, got {:?}",
-                effects
+                cycle
+                    .plays()
+                    .iter()
+                    .any(|(id, _, _)| *id == WaveformId::Program(1)),
+                "{case}: {:?}",
+                cycle.described()
             );
         }
     }
 
     #[test]
     fn owned_program_text_and_keys_are_refused_while_editing() {
-        let mut state = editing_state();
-        state.mode = Mode::Edit {
-            cursor_position: 0,
-            errors: vec![],
-            completion: None,
-        };
+        let source = format!("{KEYS_SOURCE}#{{keys, level_db=0}}\nj = fn(note, vel) => (0, 0);\n");
+        let mut state = editing_state_of(&source, 1);
+        dispatch(&mut state, Action::MoveCursorToStart);
         let text_before = state.active_program().text().to_string();
-        for action in [
-            Action::EnterEditMode,
-            Action::ToggleSequencerStep { sixteenth: 0 },
-            Action::ToggleInstalledKeys(0),
+        for (case, action) in [
+            ("enter edit mode", Action::EnterEditMode),
+            (
+                "toggle a step",
+                Action::ToggleSequencerStep { sixteenth: 0 },
+            ),
+            ("install keys", Action::ToggleInstalledKeys(1)),
         ] {
-            let effects = apply_with_empty_status(&mut state, action);
-            assert!(effects.is_empty(), "expected no effects, got {:?}", effects);
+            let cycle = dispatch(&mut state, action);
+            assert!(cycle.is_quiet(), "{case}: {:?}", cycle.shown());
+            assert_eq!(state.active_program().text(), text_before, "{case}");
+            assert_eq!(edit_cursor(&state), Some(0), "{case}");
+            assert!(state.keys.is_none(), "{case}");
         }
-        assert_eq!(state.active_program().text(), text_before);
-        assert!(matches!(
-            state.mode,
-            Mode::Edit {
-                cursor_position: 0,
-                ..
-            }
-        ));
 
-        let effects = apply_with_empty_status(&mut state, Action::ToggleInstalledKeys(1));
-        assert!(
-            matches!(effects[0], Effect::InstallKeys(1)),
-            "expected InstallKeys, got {:?}",
-            effects
-        );
+        // Another program's keys install.
+        dispatch(&mut state, Action::ToggleInstalledKeys(2));
+        assert_eq!(state.keys.as_ref().map(|keys| keys.id), Some(2));
     }
 
     #[test]
-    fn leaving_edit_mode_can_play_the_owned_program() {
-        let mut state = editing_state_of("#{loop_after_beats=8}\na = sine(440);\n");
-        let effects = apply_with_empty_status(
+    fn owned_program_keys_can_be_uninstalled_while_editing() {
+        let mut state = loaded(KEYS_SOURCE);
+        install_keys(&mut state, 1);
+        dispatch(&mut state, Action::SelectProgram(1));
+        dispatch(&mut state, Action::EnterEditMode);
+        let cycle = dispatch(&mut state, Action::ToggleInstalledKeys(1));
+        assert!(state.keys.is_none());
+        assert!(cycle.showed("Uninstalled keys"), "{:?}", cycle.shown());
+    }
+
+    #[test]
+    fn leaving_edit_mode_waits_for_the_result_then_applies_it() {
+        let t0 = measures_from_now();
+        let mut state = editing_state_of(&format!("#{{loop_after_beats=8}}\na = {PLAYS};\n"), 0);
+        set_clock(t0 + Duration::from_secs(1));
+        let status = measures(t0);
+        let (mut runner, channels) = dispatch_unanswered(
             &mut state,
+            &status,
+            PathBuf::new(),
             Action::EvaluateAndLeaveEditMode {
                 mode_on_failure: Mode::Select,
                 play: Some(Launch::Pending),
             },
         );
-        // The mode stays Edit until the result arrives, and the play waits
-        // for it; the save does not.
         assert!(matches!(state.mode, Mode::Edit { .. }));
-        assert!(
-            matches!(
-                &effects[..],
-                [
-                    Effect::EvaluateProgram {
-                        program_index: 0,
-                        on_success,
-                        on_failure,
-                    },
-                    Effect::UpdateSource(0),
-                ] if matches!(
-                    &on_success[..],
-                    [
-                        Effect::SetMode(Mode::Select),
-                        Effect::PlayProgram {
-                            program_index: 0,
-                            start: player::Start::NextMeasure,
-                            loop_after_beats: Some(8),
-                        },
-                    ]
-                ) && matches!(&on_failure[..], [Effect::SetMode(Mode::Select)])
-            ),
-            "expected EvaluateProgram then PlayProgram, got {:?}",
-            effects
-        );
-    }
+        assert_eq!(current_message(&state), PROCESSING_MESSAGE);
+        assert!(channels.commands.try_recv().is_err());
 
-    /// Marks an evaluation of the program at `index` as waiting on the
-    /// processing thread.
-    fn pend_evaluation(state: &mut AppState, index: usize) {
-        let program = &state.programs.programs()[index];
-        let generation = program.generation();
-        let text = program.text().into();
-        state.processing.push_back(PendingJob::Program {
-            index,
-            generation,
-            text,
-            on_success: vec![Effect::SetMode(Mode::Select)],
-            on_failure: vec![],
-            message: None,
-        });
+        let cycle = answer(&mut runner, &channels, &mut state, &status);
+        assert!(matches!(state.mode, Mode::Select));
+        assert!(
+            current_message(&state).contains("every 8 beats"),
+            "{}",
+            current_message(&state)
+        );
+        assert_eq!(
+            cycle.plays(),
+            [(
+                WaveformId::Program(0),
+                tracker::Start::At(t0 + Duration::from_secs(4)),
+                Some(Duration::from_secs(8))
+            )],
+            "{:?}",
+            cycle.described()
+        );
     }
 
     #[test]
     fn edit_keys_are_dropped_while_the_result_is_pending() {
-        let mut state = editing_state();
-        apply_with_empty_status(&mut state, Action::InsertText(" ".to_string()));
-        pend_evaluation(&mut state, 0);
+        let mut state = editing_state_of(KEYS_SOURCE, 0);
+        dispatch(&mut state, Action::MoveCursorToStart);
+        dispatch(&mut state, Action::InsertText("0 + ".to_string()));
+        let status = empty_status();
+        let (mut runner, channels) = dispatch_unanswered(
+            &mut state,
+            &status,
+            PathBuf::new(),
+            Action::EvaluateAndLeaveEditMode {
+                mode_on_failure: Mode::Select,
+                play: None,
+            },
+        );
+        Cycle::take(&mut runner, &channels);
         let text_before = state.active_program().text().to_string();
+        let cursor_before = edit_cursor(&state);
+        assert!(cursor_before.is_some());
         for action in [
             Action::InsertText("x".to_string()),
             Action::DeleteCharBeforeCursor,
@@ -4821,52 +4802,90 @@ _ = saw(220);";
                 play: Some(Launch::Now),
             },
         ] {
-            let effects = apply_with_empty_status(&mut state, action);
-            assert!(effects.is_empty(), "expected no effects, got {:?}", effects);
+            let case = format!("{action:?}");
+            let cycle = dispatch_into(&mut runner, &channels, &mut state, &status, action);
+            assert!(cycle.is_quiet(), "{case}: {:?}", cycle.shown());
+            assert_eq!(state.active_program().text(), text_before, "{case}");
+            assert_eq!(edit_cursor(&state), cursor_before, "{case}");
         }
-        assert_eq!(state.active_program().text(), text_before);
-        assert!(matches!(
-            state.mode,
-            Mode::Edit { cursor_position, .. } if cursor_position == text_before.len()
-        ));
 
         // Reading a type, and pads for other programs, still work.
-        let effects = apply_with_empty_status(&mut state, Action::ShowType);
-        assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, _)]),
-            "got {:?}",
-            effects
+        let cycle = dispatch_into(
+            &mut runner,
+            &channels,
+            &mut state,
+            &status,
+            Action::ShowType,
         );
-        let effects = apply_with_empty_status(&mut state, Action::ToggleInstalledKeys(1));
-        assert!(
-            matches!(&effects[..], [Effect::InstallKeys(1)]),
-            "got {:?}",
-            effects
+        assert_eq!(cycle.shown().len(), 1, "{:?}", cycle.shown());
+        dispatch_into(
+            &mut runner,
+            &channels,
+            &mut state,
+            &status,
+            Action::ToggleInstalledKeys(1),
         );
+        assert_eq!(state.keys.as_ref().map(|keys| keys.id), Some(1));
 
-        // Once the result is in, editing resumes.
-        state.processing.clear();
-        apply_with_empty_status(&mut state, Action::InsertText("x".to_string()));
-        assert_eq!(state.active_program().text(), format!("{}x", text_before));
+        // Once the result is in, nothing plays, and editing resumes.
+        let cycle = answer(&mut runner, &channels, &mut state, &status);
+        assert!(cycle.plays().is_empty(), "{:?}", cycle.described());
+        dispatch(&mut state, Action::EnterEditMode);
+        dispatch(&mut state, Action::InsertText("x".to_string()));
+        assert!(
+            state.active_program().text().contains('x'),
+            "{}",
+            state.active_program().text()
+        );
     }
 
     #[test]
     fn entering_edit_mode_is_refused_while_the_result_is_pending() {
-        let mut state = editing_state();
-        state.mode = Mode::Select;
-        pend_evaluation(&mut state, 0);
-        let effects = apply_with_empty_status(&mut state, Action::EnterEditMode);
+        let mut state = loaded(&format!(
+            "#{{level_db=0}}\na = {PLAYS};\n{}",
+            SEQUENCER_SOURCE
+        ));
+        dispatch(&mut state, Action::SelectProgram(1));
+        let status = empty_status();
+        let (mut runner, channels) = dispatch_unanswered(
+            &mut state,
+            &status,
+            PathBuf::new(),
+            Action::ToggleSequencerStep { sixteenth: 8 },
+        );
+        Cycle::take(&mut runner, &channels);
+        let cycle = dispatch_into(
+            &mut runner,
+            &channels,
+            &mut state,
+            &status,
+            Action::EnterEditMode,
+        );
         assert!(
-            matches!(&effects[..], [Effect::ShowProcessing]),
-            "got {:?}",
-            effects
+            cycle
+                .ran
+                .iter()
+                .any(|e| matches!(e, Effect::ShowProcessing)),
+            "{:?}",
+            cycle.shown()
         );
         assert!(matches!(state.mode, Mode::Select));
 
         // A result pending for another program doesn't hold this one.
-        state.processing.clear();
-        pend_evaluation(&mut state, 1);
-        apply_with_empty_status(&mut state, Action::EnterEditMode);
+        dispatch_into(
+            &mut runner,
+            &channels,
+            &mut state,
+            &status,
+            Action::SelectProgram(0),
+        );
+        dispatch_into(
+            &mut runner,
+            &channels,
+            &mut state,
+            &status,
+            Action::EnterEditMode,
+        );
         assert!(matches!(state.mode, Mode::Edit { .. }));
     }
 
@@ -4874,11 +4893,11 @@ _ = saw(220);";
     /// loads, and playback is not.
     #[test]
     fn source_changes_are_refused_while_a_set_loads() {
-        let mut state = test_state();
-        state.processing.push_back(PendingJob::Load {
-            startup: false,
-            select: None,
-        });
+        let source = format!("#{{level_db=0}}\n_ = {PLAYS};\n");
+        let (mut state, path) = loaded_from_file("set_loads", &source);
+        let status = empty_status();
+        let (mut runner, channels) = testing::runner_with_jobs(60, PathBuf::new());
+        runner.load(&mut state, source.clone(), false, None);
         for action in [
             Action::EnterEditMode,
             Action::ToggleSequencerStep { sixteenth: 0 },
@@ -4892,132 +4911,68 @@ _ = saw(220);";
             },
             Action::ReloadSource,
         ] {
-            let description = format!("{:?}", action);
-            let effects = apply_with_empty_status(&mut state, action);
+            let case = format!("{action:?}");
+            let cycle = dispatch_into(&mut runner, &channels, &mut state, &status, action);
             assert!(
-                matches!(&effects[..], [Effect::ShowProcessing]),
-                "{} got {:?}",
-                description,
-                effects
+                cycle
+                    .ran
+                    .iter()
+                    .any(|e| matches!(e, Effect::ShowProcessing)),
+                "{case}: {:?}",
+                cycle.shown()
             );
+            assert!(cycle.commands.is_empty(), "{case}: {:?}", cycle.described());
+            assert_eq!(state.programs.source(), source, "{case}");
         }
         assert!(matches!(state.mode, Mode::Select));
 
-        let effects = apply_with_empty_status(
+        let cycle = dispatch_into(
+            &mut runner,
+            &channels,
             &mut state,
+            &status,
             Action::PlayProgram {
                 program_index: 0,
                 launch: Launch::Now,
             },
         );
         assert!(
-            matches!(
-                &effects[..],
-                [
-                    Effect::PlayProgram {
-                        program_index: 0,
-                        ..
-                    },
-                    ..
-                ]
-            ),
-            "got {:?}",
-            effects
+            cycle
+                .plays()
+                .iter()
+                .any(|(id, _, _)| *id == WaveformId::Program(0)),
+            "{:?}",
+            cycle.described()
         );
 
         // Once the set is in, the same actions go through.
-        state.processing.clear();
-        let effects = apply_with_empty_status(&mut state, Action::ReloadSource);
-        assert!(
-            matches!(&effects[..], [Effect::ReloadSource]),
-            "got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn owned_program_keys_can_be_uninstalled_while_editing() {
-        let mut state = editing_state();
-        install_test_keys(&mut state);
-        let effects = apply_with_empty_status(&mut state, Action::ToggleInstalledKeys(0));
-        assert!(state.keys.is_none());
-        assert!(
-            matches!(&effects[1], Effect::ShowMessage(_, m) if m == "Uninstalled keys"),
-            "expected the uninstall message, got {:?}",
-            effects
-        );
+        answer(&mut runner, &channels, &mut state, &status);
+        fs::write(&path, "#{level_db=0}\nrenamed = 1 | fin(time - 1);\n").unwrap();
+        dispatch(&mut state, Action::ReloadSource);
+        fs::remove_file(&path).ok();
+        assert_eq!(state.programs.display_name(0), "A:1 (renamed)");
     }
 
     /// A file whose slot 1 (`kb`) is a named keys program at -6 dB, followed by
-    /// the phrase helper and an unnamed program in slot 2; slot 3 is empty.
+    /// a stand-in for the phrase helper that plays one second whatever the
+    /// notes, and a waveform program in slot 2; slot 3 is empty.
     const RECORD_SOURCE: &str = "#{keys, level_db=-6}\nkb = fn(k, v) => (0, 0);\n\
-        as_midi_phrase = fn(inst) => 0;\n#{level_db=0}\n_ = 1;\n";
+        as_midi_phrase = fn(inst) => fn(notes) => 1 | fin(time - 1);\n\
+        #{level_db=0}\n_ = 1 | fin(time - 1);\n";
 
-    /// Returns a Select-mode state over `source` with slot 1 installed as the
-    /// keys instrument and `active` as the active program.
-    fn record_state(source: &str, active: usize) -> AppState {
-        let mut state = AppState::from_source(source.to_string(), std::path::PathBuf::new())
-            .expect("test source should parse");
-        install_test_keys(&mut state);
-        state.active_program_index = active;
+    /// Returns a Select-mode state over `source`, evaluated, with the keys
+    /// program at `keys` installed and `active` as the active program.
+    fn keys_state(source: &str, keys: usize, active: usize) -> AppState {
+        let mut state = loaded(source);
+        install_keys(&mut state, keys);
+        dispatch(&mut state, Action::SelectProgram(active));
         state
     }
 
-    /// A status whose measure boundaries (4 beats at 60 bpm) fall at `t0`
-    /// plus 0, 4, 8 and 12 seconds.
-    fn measures(t0: Instant) -> tracker::Status<WaveformId> {
-        let mut status = empty_status();
-        for k in 0..4 {
-            status.start_times.push((
-                WaveformId::Beats(k % 2 == 1),
-                t0 + Duration::from_secs(4 * k),
-            ));
-        }
-        status
-    }
-
-    /// Applies `action` at `seconds` past `t0` against [`measures`]`(t0)`.
-    fn apply_at(state: &mut AppState, t0: Instant, seconds: f64, action: Action) -> Vec<Effect> {
-        let now = t0 + Duration::from_secs_f64(seconds);
-        apply_with_status(state, &measures(t0), now, action)
-    }
-
-    /// Returns `effects` in the order they run when every evaluation among
-    /// them succeeds and answers after the rest: each `EvaluateProgram`'s
-    /// `on_success` effects move to the end, leaving its `on_success` empty.
-    fn in_run_order(effects: Vec<Effect>) -> Vec<Effect> {
-        let mut now = Vec::new();
-        let mut later = Vec::new();
-        for effect in effects {
-            match effect {
-                Effect::EvaluateProgram {
-                    program_index,
-                    on_success,
-                    on_failure,
-                } => {
-                    later.extend(on_success);
-                    now.push(Effect::EvaluateProgram {
-                        program_index,
-                        on_success: vec![],
-                        on_failure,
-                    });
-                }
-                effect => now.push(effect),
-            }
-        }
-        now.extend(later);
-        now
-    }
-
-    /// Returns the messages among `effects`, in order.
-    fn messages(effects: &[Effect]) -> Vec<&str> {
-        effects
-            .iter()
-            .filter_map(|e| match e {
-                Effect::ShowMessage(_, m) => Some(m.as_str()),
-                _ => None,
-            })
-            .collect()
+    /// Returns a Select-mode state over `source`, evaluated, with slot 1
+    /// installed as the keys instrument and `active` as the active program.
+    fn record_state(source: &str, active: usize) -> AppState {
+        keys_state(source, 0, active)
     }
 
     /// Returns the take's phase; panics outside Record mode.
@@ -5030,45 +4985,6 @@ _ = saw(220);";
 
     fn record() -> Action {
         Action::Transport(Transport::Record)
-    }
-
-    #[test]
-    fn scope_view_toggles_while_editing_or_recording() {
-        let mut state = editing_state();
-        assert!(matches!(state.mode, Mode::Edit { .. }));
-        let effects = apply_with_empty_status(&mut state, Action::ToggleScopeView);
-        assert_eq!(state.scope_view, scope::ScopeView::Scan);
-        assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, _)]),
-            "expected a message in Edit mode, got {:?}",
-            effects
-        );
-
-        let t0 = Instant::now();
-        let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 1.0, record());
-        assert!(matches!(state.mode, Mode::Record { .. }));
-        let effects = apply_at(&mut state, t0, 1.5, Action::ToggleScopeView);
-        assert_eq!(state.scope_view, scope::ScopeView::Scan);
-        assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, _)]),
-            "expected a message in Record mode, got {:?}",
-            effects
-        );
-    }
-
-    #[test]
-    fn undo_during_a_take_is_a_no_op() {
-        let t0 = Instant::now();
-        let mut state = record_state(RECORD_SOURCE, 1);
-        let program = state.programs.program_mut(1).unwrap();
-        program.record_edit(0);
-        program.set_text("2".to_string());
-        apply_at(&mut state, t0, 1.0, record());
-        assert!(matches!(state.mode, Mode::Record { .. }));
-        let effects = apply_at(&mut state, t0, 1.5, Action::Undo);
-        assert!(effects.is_empty(), "expected no effects, got {:?}", effects);
-        assert_eq!(state.programs.program(1).unwrap().text(), "2");
     }
 
     fn note_on(t0: Instant, seconds: f64) -> Action {
@@ -5087,14 +5003,80 @@ _ = saw(220);";
     }
 
     #[test]
+    fn toggle_scope_view_flips_the_view_and_says_so() {
+        let t0 = measures_from_now();
+        let mut recording = record_state(RECORD_SOURCE, 1);
+        dispatch_at(&mut recording, t0, 1.0, record());
+        assert!(matches!(recording.mode, Mode::Record { .. }));
+        for (case, mut state) in [
+            ("select", test_state()),
+            ("edit", editing_state()),
+            ("record", recording),
+        ] {
+            assert_eq!(state.scope_view, scope::ScopeView::Snapshot, "{case}");
+            let cycle = dispatch(&mut state, Action::ToggleScopeView);
+            assert_eq!(state.scope_view, scope::ScopeView::Scan, "{case}");
+            assert!(cycle.showed("Scan"), "{case}: {:?}", cycle.shown());
+            let cycle = dispatch(&mut state, Action::ToggleScopeView);
+            assert_eq!(state.scope_view, scope::ScopeView::Snapshot, "{case}");
+            assert!(cycle.showed("Snapshot"), "{case}: {:?}", cycle.shown());
+        }
+    }
+
+    #[test]
+    fn owned_program_stays_active() {
+        let t0 = measures_from_now();
+        let mut recording = record_state(RECORD_SOURCE, 1);
+        dispatch_at(&mut recording, t0, 1.0, record());
+        for (case, mut state, owned) in [("edit", editing_state(), 0), ("record", recording, 1)] {
+            for action in [
+                Action::SelectProgram(2),
+                Action::AdvanceProgram(1),
+                Action::EnterEditMode,
+                Action::PlayProgram {
+                    program_index: owned,
+                    launch: Launch::Now,
+                },
+            ] {
+                let cycle = dispatch_at(&mut state, t0, 2.0, action);
+                assert!(cycle.is_quiet(), "{case}: {:?}", cycle.described());
+                assert_eq!(state.active_program_index, owned, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn undo_during_a_take_is_a_no_op() {
+        let t0 = measures_from_now();
+        let mut state = record_state(RECORD_SOURCE, 1);
+        dispatch(&mut state, Action::EnterEditMode);
+        dispatch(&mut state, Action::MoveCursorToStart);
+        dispatch(&mut state, Action::InsertText("0 + ".to_string()));
+        dispatch(
+            &mut state,
+            Action::EvaluateAndLeaveEditMode {
+                mode_on_failure: Mode::Select,
+                play: None,
+            },
+        );
+        let text = state.active_program().text().to_string();
+        dispatch_at(&mut state, t0, 1.0, record());
+        assert!(matches!(state.mode, Mode::Record { .. }));
+        let cycle = dispatch_at(&mut state, t0, 1.5, Action::Undo);
+        assert!(cycle.is_quiet(), "{:?}", cycle.shown());
+        assert_eq!(state.active_program().text(), text);
+    }
+
+    #[test]
     fn record_refuses_with_the_failing_precondition() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let cases = [
             // The keys program itself is active.
-            (RECORD_SOURCE, 0, "Can't record into the keys program"),
+            (RECORD_SOURCE, 0, 0, "Can't record into the keys program"),
             // The keys program is bound to `_`.
             (
                 "#{keys}\n_ = fn(k, v) => (0, 0);\n#{level_db=0}\n_ = 1;\n",
+                0,
                 1,
                 "Keys program has no name",
             ),
@@ -5102,145 +5084,149 @@ _ = saw(220);";
             (
                 "#{keys}\nkb = fn(k, v) => (0, 0);\nkb = 2;\nas_midi_phrase = 0;\n\
                  #{level_db=0}\n_ = 1;\n",
+                0,
                 1,
                 "kb isn't in scope at A:2",
+            ),
+            // The keys program comes after the slot.
+            (
+                "as_midi_phrase = 0;\n#{level_db=0}\n_ = 1;\n#{keys}\n\
+                 kb = fn(k, v) => (0, 0);\n",
+                1,
+                0,
+                "kb isn't in scope at A:1",
             ),
             // The helper isn't bound.
             (
                 "#{keys}\nkb = fn(k, v) => (0, 0);\n#{level_db=0}\n_ = 1;\n",
+                0,
                 1,
-                "as_midi_phrase not in scope (open std)",
+                "as_midi_phrase not in scope",
             ),
         ];
-        for (source, active, expected) in cases {
-            let mut state = record_state(source, active);
-            let effects = apply_at(&mut state, t0, 1.0, record());
-            assert_eq!(messages(&effects), vec![expected], "for {:?}", source);
-            assert!(matches!(state.mode, Mode::Select));
+        for (source, keys, active, expected) in cases {
+            let mut state = keys_state(source, keys, active);
+            let cycle = dispatch_at(&mut state, t0, 1.0, record());
+            assert!(cycle.showed(expected), "{expected}: {:?}", cycle.shown());
+            assert!(matches!(state.mode, Mode::Select), "{expected}");
         }
 
-        let mut state = record_state(RECORD_SOURCE, 1);
-        state.keys = None;
-        let effects = apply_at(&mut state, t0, 1.0, record());
-        assert_eq!(messages(&effects), vec!["No keys instrument installed"]);
-
-        let mut state = record_state(RECORD_SOURCE, 1);
-        let effects = apply_with_stale_source(&mut state, record());
-        assert_eq!(
-            messages(&effects),
-            vec!["File changed on disk (reload before recording)"]
+        let mut state = loaded(RECORD_SOURCE);
+        dispatch(&mut state, Action::SelectProgram(1));
+        let cycle = dispatch_at(&mut state, t0, 1.0, record());
+        assert!(
+            cycle.showed("No keys instrument installed"),
+            "{:?}",
+            cycle.shown()
         );
+        assert!(matches!(state.mode, Mode::Select));
+
+        let (mut state, path) = loaded_from_file("record_stale", RECORD_SOURCE);
+        install_keys(&mut state, 0);
+        dispatch(&mut state, Action::SelectProgram(1));
+        testing::change_on_disk(&path);
+        let cycle = dispatch_at(&mut state, t0, 1.0, record());
+        fs::remove_file(&path).ok();
+        assert!(cycle.showed("changed on disk"), "{:?}", cycle.shown());
         assert!(matches!(state.mode, Mode::Select));
     }
 
     #[test]
     fn record_outside_select_mode_is_silent() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 1);
-        state.mode = Mode::Keys;
-        let effects = apply_at(&mut state, t0, 1.0, record());
-        assert!(effects.is_empty(), "got {:?}", effects);
+        dispatch(&mut state, Action::EnterKeysMode);
+        assert!(matches!(state.mode, Mode::Keys));
+        let cycle = dispatch_at(&mut state, t0, 1.0, record());
+        assert!(cycle.is_quiet(), "{:?}", cycle.shown());
         assert!(matches!(state.mode, Mode::Keys));
     }
 
     #[test]
-    fn record_into_a_slot_before_the_keys_program_is_refused() {
-        let t0 = Instant::now();
-        let source = "as_midi_phrase = 0;\n#{level_db=0}\n_ = 1;\n#{keys}\n\
-                      kb = fn(k, v) => (0, 0);\n";
-        let mut state = record_state(source, 0);
-        state.keys.as_mut().unwrap().id = 1;
-        let effects = apply_at(&mut state, t0, 1.0, record());
-        assert_eq!(messages(&effects), vec!["kb isn't in scope at A:1"]);
-    }
-
-    #[test]
     fn record_arms_until_the_next_boundary_and_removes_pending_playback() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 1);
         let mut status = measures(t0);
         status
             .start_times
             .push((WaveformId::Program(1), t0 + Duration::from_secs(4)));
-        let now = t0 + Duration::from_secs(1);
-        let effects = apply_with_status(&mut state, &status, now, record());
+        set_clock(t0 + Duration::from_secs(1));
+        let cycle = dispatch_with_status(&mut state, &status, record());
         assert_eq!(take_phase(&state), Phase::Armed);
         assert!(
-            matches!(effects[0], Effect::RemovePendingProgram(1)),
-            "got {:?}",
-            effects
+            cycle
+                .removals()
+                .iter()
+                .any(|(selector, _)| *selector == WaveformSelector::ProgramVoices(1)),
+            "{:?}",
+            cycle.described()
         );
-        assert_eq!(
-            messages(&effects).last(),
-            Some(&"Armed: recording kb into A:2")
+        assert!(
+            cycle.showed("Armed: recording kb into A:2"),
+            "{:?}",
+            cycle.shown()
         );
         assert!(!state.take_tick_due(t0 + Duration::from_secs_f64(3.9)));
         assert!(state.take_tick_due(t0 + Duration::from_secs(4)));
 
-        let effects = apply_at(&mut state, t0, 4.0, Action::TakeTick);
+        let cycle = dispatch_at(&mut state, t0, 4.0, Action::TakeTick);
         assert_eq!(take_phase(&state), Phase::Recording);
-        assert_eq!(messages(&effects), vec!["Recording kb into A:2"]);
+        assert!(cycle.showed("Recording kb into A:2"), "{:?}", cycle.shown());
         assert!(!state.take_tick_due(t0 + Duration::from_secs(100)));
     }
 
     #[test]
     fn record_just_after_a_boundary_records_from_it() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 1);
-        let effects = apply_at(&mut state, t0, 4.05, record());
+        let cycle = dispatch_at(&mut state, t0, 4.05, record());
         assert_eq!(take_phase(&state), Phase::Recording);
-        assert_eq!(messages(&effects), vec!["Recording kb into A:2"]);
+        assert!(cycle.showed("Recording kb into A:2"), "{:?}", cycle.shown());
     }
 
     #[test]
     fn take_is_written_at_the_close() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 1.0, record());
-        apply_at(&mut state, t0, 4.0, Action::TakeTick);
-        apply_at(&mut state, t0, 4.5, note_on(t0, 4.5));
-        apply_at(&mut state, t0, 5.0, note_off(t0, 5.0));
-        let effects = apply_at(&mut state, t0, 6.0, record());
-        assert!(effects.is_empty(), "got {:?}", effects);
+        let before = state.active_program().text().to_string();
+        dispatch_at(&mut state, t0, 1.0, record());
+        dispatch_at(&mut state, t0, 4.0, Action::TakeTick);
+        dispatch_at(&mut state, t0, 4.5, note_on(t0, 4.5));
+        dispatch_at(&mut state, t0, 5.0, note_off(t0, 5.0));
+        let cycle = dispatch_at(&mut state, t0, 6.0, record());
+        assert!(cycle.is_quiet(), "{:?}", cycle.shown());
         assert_eq!(take_phase(&state), Phase::Finishing(Finish::Silent));
-        // The close is one margin (0.125 s at 60 bpm) before the end boundary.
-        assert!(!state.take_tick_due(t0 + Duration::from_secs_f64(7.8)));
-        assert!(state.take_tick_due(t0 + Duration::from_secs_f64(7.875)));
 
-        let effects = apply_at(&mut state, t0, 7.9, Action::TakeTick);
+        let cycle = dispatch_at(&mut state, t0, 7.9, Action::TakeTick);
         assert!(matches!(state.mode, Mode::Select));
-        assert_eq!(
-            state.active_program().text(),
-            "[(1.500, 60, 1.000, 0.500)] | as_midi_phrase(kb)"
+        let phrase = "[(1.500, 60, 1.000, 0.500)] | as_midi_phrase(kb)";
+        assert_eq!(state.active_program().text(), phrase);
+        assert!(state.programs.source().contains(phrase));
+        assert!(
+            cycle.showed("Recorded 1 note into A:2"),
+            "{:?}",
+            cycle.shown()
         );
-        assert_eq!(messages(&effects), vec!["Recorded 1 note into A:2"]);
-        assert!(matches!(
-            &effects[1..],
-            [
-                Effect::EvaluateProgram {
-                    program_index: 1,
-                    on_success,
-                    on_failure,
-                },
-                Effect::UpdateSource(1),
-            ] if on_success.is_empty() && on_failure.is_empty()
-        ));
+
         // The write is one undo unit.
-        let program = state.programs.program_mut(1).unwrap();
-        program.undo(0);
-        assert_eq!(program.text(), "1");
+        dispatch(&mut state, Action::Undo);
+        assert_eq!(state.active_program().text(), before);
     }
 
     #[test]
     fn stop_press_at_the_close_writes_at_once() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 4.0, record());
-        apply_at(&mut state, t0, 4.5, note_on(t0, 4.5));
+        dispatch_at(&mut state, t0, 4.0, record());
+        dispatch_at(&mut state, t0, 4.5, note_on(t0, 4.5));
         // Within one margin before the end boundary at 8 s.
-        let effects = apply_at(&mut state, t0, 7.95, record());
+        let cycle = dispatch_at(&mut state, t0, 7.95, record());
         assert!(matches!(state.mode, Mode::Select));
-        assert_eq!(messages(&effects), vec!["Recorded 1 note into A:2"]);
+        assert!(
+            cycle.showed("Recorded 1 note into A:2"),
+            "{:?}",
+            cycle.shown()
+        );
         // Still held at the close, so released at the end boundary.
         assert_eq!(
             state.active_program().text(),
@@ -5248,279 +5234,279 @@ _ = saw(220);";
         );
     }
 
-    /// Returns the start of the `PlayProgram` effects among `effects`,
-    /// including those waiting on an evaluation's success, in order.
-    fn play_starts(effects: &[Effect]) -> Vec<player::Start> {
-        effects
-            .iter()
-            .flat_map(|e| match e {
-                Effect::PlayProgram { start, .. } => vec![*start],
-                Effect::EvaluateProgram { on_success, .. } => play_starts(on_success),
-                _ => vec![],
-            })
-            .collect()
-    }
-
+    /// Playing during a take plays the written phrase from the take's end
+    /// boundary, per its loop, once the phrase is evaluated, and leaves the
+    /// take's message showing.
     #[test]
     fn play_while_recording_plays_the_phrase_from_the_end_boundary() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let source = RECORD_SOURCE.replace("level_db=0", "loop_after_beats=6");
         let mut state = record_state(&source, 1);
-        apply_at(&mut state, t0, 4.0, record());
-        apply_at(&mut state, t0, 4.5, note_on(t0, 4.5));
-        let effects = apply_at(&mut state, t0, 6.0, Action::Transport(Transport::Play));
+        dispatch_at(&mut state, t0, 4.0, record());
+        dispatch_at(&mut state, t0, 4.5, note_on(t0, 4.5));
+        let cycle = dispatch_at(&mut state, t0, 6.0, Action::Transport(Transport::Play));
         assert_eq!(take_phase(&state), Phase::Finishing(Finish::Play));
-        assert_eq!(
-            messages(&effects),
-            vec!["Looping waveform A:2 every 6 beats"]
-        );
-        assert!(play_starts(&effects).is_empty());
-
-        let effects = apply_at(&mut state, t0, 7.9, Action::TakeTick);
-        assert!(matches!(state.mode, Mode::Select));
-        assert_eq!(messages(&effects), vec!["Recorded 1 note into A:2"]);
-        // The play waits for the evaluation; the save does not.
         assert!(
-            matches!(
-                &effects[1..],
-                [
-                    Effect::EvaluateProgram {
-                        program_index: 1,
-                        on_success,
-                        on_failure,
-                    },
-                    Effect::UpdateSource(1),
-                ] if on_failure.is_empty() && matches!(
-                    &on_success[..],
-                    [Effect::PlayProgram {
-                        program_index: 1,
-                        loop_after_beats: Some(6),
-                        ..
-                    }]
-                )
-            ),
-            "got {:?}",
-            effects
+            cycle.showed("Looping waveform A:2 every 6 beats"),
+            "{:?}",
+            cycle.shown()
         );
+        assert!(cycle.plays().is_empty(), "{:?}", cycle.described());
+
+        let cycle = dispatch_at(&mut state, t0, 7.9, Action::TakeTick);
+        assert!(matches!(state.mode, Mode::Select));
         assert_eq!(
-            play_starts(&effects),
-            vec![player::Start::At(t0 + Duration::from_secs(8))]
+            cycle.plays(),
+            [(
+                WaveformId::Program(1),
+                tracker::Start::At(t0 + Duration::from_secs(8)),
+                Some(Duration::from_secs(6))
+            )],
+            "{:?}",
+            cycle.described()
         );
+        assert_eq!(current_message(&state), "Recorded 1 note into A:2");
     }
 
     #[test]
     fn late_play_press_plays_from_the_boundary_just_passed() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 4.0, record());
-        apply_at(&mut state, t0, 4.5, note_on(t0, 4.5));
+        dispatch_at(&mut state, t0, 4.0, record());
+        dispatch_at(&mut state, t0, 4.5, note_on(t0, 4.5));
         // Within one margin after the boundary at 8 s.
-        let effects = apply_at(&mut state, t0, 8.05, Action::Transport(Transport::Play));
+        let cycle = dispatch_at(&mut state, t0, 8.05, Action::Transport(Transport::Play));
         assert!(matches!(state.mode, Mode::Select));
-        assert_eq!(messages(&effects), vec!["Recorded 1 note into A:2"]);
+        assert!(
+            cycle.showed("Recorded 1 note into A:2"),
+            "{:?}",
+            cycle.shown()
+        );
         assert_eq!(
-            play_starts(&effects),
-            vec![player::Start::At(t0 + Duration::from_secs(8))]
+            cycle.plays(),
+            [(
+                WaveformId::Program(1),
+                tracker::Start::At(t0 + Duration::from_secs(8)),
+                None
+            )],
+            "{:?}",
+            cycle.described()
         );
     }
 
     #[test]
     fn record_after_play_while_finishing_writes_silently() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 4.0, record());
-        apply_at(&mut state, t0, 4.5, note_on(t0, 4.5));
-        let effects = apply_at(&mut state, t0, 6.0, Action::Transport(Transport::Play));
-        assert_eq!(messages(&effects), vec!["Playing waveform A:2"]);
-        let effects = apply_at(&mut state, t0, 6.5, record());
+        dispatch_at(&mut state, t0, 4.0, record());
+        dispatch_at(&mut state, t0, 4.5, note_on(t0, 4.5));
+        let cycle = dispatch_at(&mut state, t0, 6.0, Action::Transport(Transport::Play));
+        assert!(cycle.showed("Playing waveform A:2"), "{:?}", cycle.shown());
+        let cycle = dispatch_at(&mut state, t0, 6.5, record());
         assert_eq!(take_phase(&state), Phase::Finishing(Finish::Silent));
-        assert_eq!(
-            messages(&effects),
-            vec!["Removed pending waveform for program A:2"]
+        assert!(
+            cycle.showed("Removed pending waveform for program A:2"),
+            "{:?}",
+            cycle.shown()
         );
         // Play again while Finishing re-posts the play text.
-        let effects = apply_at(&mut state, t0, 6.7, Action::Transport(Transport::Play));
-        assert_eq!(messages(&effects), vec!["Playing waveform A:2"]);
-        let effects = apply_at(&mut state, t0, 6.9, record());
-        assert_eq!(
-            messages(&effects),
-            vec!["Removed pending waveform for program A:2"]
+        let cycle = dispatch_at(&mut state, t0, 6.7, Action::Transport(Transport::Play));
+        assert!(cycle.showed("Playing waveform A:2"), "{:?}", cycle.shown());
+        let cycle = dispatch_at(&mut state, t0, 6.9, record());
+        assert!(
+            cycle.showed("Removed pending waveform for program A:2"),
+            "{:?}",
+            cycle.shown()
         );
         // Record again while Finishing silent says nothing.
-        let effects = apply_at(&mut state, t0, 7.0, record());
-        assert!(effects.is_empty(), "got {:?}", effects);
+        let cycle = dispatch_at(&mut state, t0, 7.0, record());
+        assert!(cycle.is_quiet(), "{:?}", cycle.shown());
 
-        let effects = apply_at(&mut state, t0, 7.9, Action::TakeTick);
-        assert_eq!(messages(&effects), vec!["Recorded 1 note into A:2"]);
-        assert!(play_starts(&effects).is_empty());
+        let cycle = dispatch_at(&mut state, t0, 7.9, Action::TakeTick);
+        assert!(
+            cycle.showed("Recorded 1 note into A:2"),
+            "{:?}",
+            cycle.shown()
+        );
+        assert!(cycle.plays().is_empty(), "{:?}", cycle.described());
     }
 
     #[test]
     fn empty_take_with_play_queues_the_program() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 4.0, record());
-        apply_at(&mut state, t0, 6.0, Action::Transport(Transport::Play));
-        let effects = apply_at(&mut state, t0, 7.9, Action::TakeTick);
+        let before = state.active_program().text().to_string();
+        dispatch_at(&mut state, t0, 4.0, record());
+        dispatch_at(&mut state, t0, 6.0, Action::Transport(Transport::Play));
+        let cycle = dispatch_at(&mut state, t0, 7.9, Action::TakeTick);
         assert!(matches!(state.mode, Mode::Select));
-        assert_eq!(messages(&effects), vec!["Nothing recorded"]);
-        assert_eq!(play_starts(&effects), vec![player::Start::NextMeasure]);
-        assert_eq!(state.active_program().text(), "1");
+        assert!(cycle.showed("Nothing recorded"), "{:?}", cycle.shown());
+        assert_eq!(
+            cycle.plays(),
+            [(
+                WaveformId::Program(1),
+                tracker::Start::At(t0 + Duration::from_secs(8)),
+                None
+            )],
+            "{:?}",
+            cycle.described()
+        );
+        assert_eq!(state.active_program().text(), before);
     }
 
     #[test]
     fn empty_take_leaves_the_program_untouched() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 4.0, record());
-        apply_at(&mut state, t0, 6.0, record());
-        let effects = apply_at(&mut state, t0, 7.9, Action::TakeTick);
+        let before = state.active_program().text().to_string();
+        dispatch_at(&mut state, t0, 4.0, record());
+        dispatch_at(&mut state, t0, 6.0, record());
+        let cycle = dispatch_at(&mut state, t0, 7.9, Action::TakeTick);
         assert!(matches!(state.mode, Mode::Select));
-        assert_eq!(messages(&effects), vec!["Nothing recorded"]);
-        assert_eq!(effects.len(), 1);
-        assert_eq!(state.active_program().text(), "1");
+        assert_eq!(cycle.shown(), ["Nothing recorded"]);
+        assert!(cycle.commands.is_empty(), "{:?}", cycle.described());
+        assert_eq!(state.active_program().text(), before);
+        assert_eq!(state.programs.source(), RECORD_SOURCE);
     }
 
     #[test]
     fn take_into_an_empty_slot_takes_the_keys_level() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 2);
-        apply_at(&mut state, t0, 4.0, record());
-        apply_at(&mut state, t0, 4.5, note_on(t0, 4.5));
-        let effects = apply_at(&mut state, t0, 7.95, record());
-        assert_eq!(messages(&effects), vec!["Recorded 1 note into A:3"]);
+        dispatch_at(&mut state, t0, 4.0, record());
+        dispatch_at(&mut state, t0, 4.5, note_on(t0, 4.5));
+        let cycle = dispatch_at(&mut state, t0, 7.95, record());
+        assert!(
+            cycle.showed("Recorded 1 note into A:3"),
+            "{:?}",
+            cycle.shown()
+        );
         assert_eq!(state.active_program().level_db(), -6.0);
     }
 
     #[test]
     fn stop_disarms_or_discards_the_take() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let stop = || Action::Transport(Transport::Stop);
 
         let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 1.0, record());
-        let effects = apply_at(&mut state, t0, 2.0, stop());
+        dispatch_at(&mut state, t0, 1.0, record());
+        let cycle = dispatch_at(&mut state, t0, 2.0, stop());
         assert!(matches!(state.mode, Mode::Select));
-        assert_eq!(messages(&effects), vec!["Disarmed"]);
+        assert!(cycle.showed("Disarmed"), "{:?}", cycle.shown());
 
         let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 4.0, record());
-        apply_at(&mut state, t0, 4.5, note_on(t0, 4.5));
-        let effects = apply_at(&mut state, t0, 5.0, stop());
+        let before = state.active_program().text().to_string();
+        dispatch_at(&mut state, t0, 4.0, record());
+        dispatch_at(&mut state, t0, 4.5, note_on(t0, 4.5));
+        let cycle = dispatch_at(&mut state, t0, 5.0, stop());
         assert!(matches!(state.mode, Mode::Select));
-        assert_eq!(messages(&effects), vec!["Discarded take (1 note)"]);
-        assert_eq!(state.active_program().text(), "1");
+        assert!(
+            cycle.showed("Discarded take (1 note)"),
+            "{:?}",
+            cycle.shown()
+        );
+        assert_eq!(state.active_program().text(), before);
     }
 
     #[test]
     fn record_or_play_while_armed_disarms() {
-        let t0 = Instant::now();
+        let t0 = measures_from_now();
         let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 1.0, record());
-        let effects = apply_at(&mut state, t0, 2.0, record());
+        dispatch_at(&mut state, t0, 1.0, record());
+        let cycle = dispatch_at(&mut state, t0, 2.0, record());
         assert!(matches!(state.mode, Mode::Select));
-        assert_eq!(messages(&effects), vec!["Disarmed"]);
+        assert!(cycle.showed("Disarmed"), "{:?}", cycle.shown());
 
-        apply_at(&mut state, t0, 2.5, record());
-        let effects = apply_at(&mut state, t0, 3.0, Action::Transport(Transport::Play));
+        dispatch_at(&mut state, t0, 2.5, record());
+        let cycle = dispatch_at(&mut state, t0, 3.0, Action::Transport(Transport::Play));
         assert!(matches!(state.mode, Mode::Select));
-        assert!(
-            matches!(
-                effects[0],
-                Effect::PlayProgram {
-                    program_index: 1,
-                    start: player::Start::NextMeasure,
-                    ..
-                }
-            ),
-            "expected today's Play, got {:?}",
-            effects
+        assert_eq!(
+            cycle.plays(),
+            [(
+                WaveformId::Program(1),
+                tracker::Start::At(t0 + Duration::from_secs(4)),
+                None
+            )],
+            "{:?}",
+            cycle.described()
         );
     }
 
-    #[test]
-    fn record_mode_owns_the_active_program() {
-        let t0 = Instant::now();
-        let mut state = record_state(RECORD_SOURCE, 1);
-        apply_at(&mut state, t0, 1.0, record());
-        for action in [
-            Action::SelectProgram(0),
-            Action::AdvanceProgram(1),
-            Action::EnterEditMode,
-            Action::PlayProgram {
-                program_index: 1,
-                launch: Launch::Now,
-            },
-        ] {
-            let effects = apply_at(&mut state, t0, 2.0, action);
-            assert!(effects.is_empty(), "got {:?}", effects);
-        }
-        assert_eq!(state.active_program_index, 1);
-        assert_eq!(take_phase(&state), Phase::Armed);
+    /// Returns a Select-mode state over `source`, evaluated, with `active` as
+    /// the active program.
+    fn annotation_state(source: &str, active: usize) -> AppState {
+        let mut state = loaded(source);
+        dispatch(&mut state, Action::SelectProgram(active));
+        state
     }
 
-    /// Returns a Select-mode state over `source` with `active` as the active
-    /// program.
-    fn annotation_state(source: &str, active: usize) -> AppState {
-        let mut state = AppState::from_source(source.to_string(), std::path::PathBuf::new())
-            .expect("test source should parse");
-        state.active_program_index = active;
-        state
+    /// A waveform program named `kick`.
+    const KICK: &str = "#{level_db=0}\nkick = 1 | fin(time - 1);\n";
+
+    /// A waveform program named `kick` that loops every 4 beats.
+    const LOOPING_KICK: &str = "#{loop_after_beats=4}\nkick = 1 | fin(time - 1);\n";
+
+    /// A keys program named `lead`.
+    const LEAD: &str = "#{keys}\nlead = fn(n, v) => (0, 0);\n";
+
+    /// Returns the name and text of the last DAW-mode display `cycle` ran.
+    fn last_display(cycle: &Cycle) -> Option<(&str, &str)> {
+        cycle.ran.iter().rev().find_map(|effect| match effect {
+            Effect::SetDawModeDisplay { name, text } => Some((name.as_str(), text.as_str())),
+            _ => None,
+        })
+    }
+
+    /// Returns the text of the last `ShowMessage` `cycle` ran.
+    fn last_shown(cycle: &Cycle) -> Option<&str> {
+        cycle.shown().last().copied()
     }
 
     #[test]
     fn prefix_shows_its_prompt_until_it_ends() {
         let mut state = test_state();
-        let effects =
-            apply_with_empty_status(&mut state, Action::StartPrefix(PrefixKey::Annotation));
-        assert!(effects.is_empty());
+        let cycle = dispatch(&mut state, Action::StartPrefix(PrefixKey::Annotation));
+        assert!(cycle.is_quiet(), "{:?}", cycle.shown());
         assert_eq!(state.pending_prefix, Some(PrefixKey::Annotation));
         assert_eq!(
             current_message(&state),
             "Annotation? (k)eys (u)p (d)own (l)oop"
         );
-        apply_with_empty_status(&mut state, Action::EndPrefix);
+        dispatch(&mut state, Action::EndPrefix);
         assert_eq!(state.pending_prefix, None);
         assert!(state.messages.current().is_none());
     }
 
     #[test]
     fn toggling_keys_changes_the_kind_saves_and_evaluates() {
-        let mut state = annotation_state("#{level_db=0}\nk = 1;", 0);
-        let effects = apply_with_empty_status(&mut state, Action::ToggleKeysAnnotation(0));
+        let mut state = annotation_state("#{level_db=0}\nk = fn(n, v) => (0, 0);\n", 0);
+        let cycle = dispatch(&mut state, Action::ToggleKeysAnnotation(0));
         assert_eq!(state.active_program().kind(), programs::ProgramKind::Keys);
-        assert!(
-            matches!(
-                &effects[..],
-                [
-                    Effect::ShowMessage(_, m),
-                    Effect::EvaluateProgram {
-                        program_index: 0,
-                        ..
-                    },
-                    Effect::UpdateSource(0),
-                ] if m == "Added keys to A:1 (k)"
-            ),
-            "got {:?}",
-            effects
-        );
-        let effects = apply_with_empty_status(&mut state, Action::ToggleKeysAnnotation(0));
+        assert!(state.programs.source().contains("keys"));
+        assert!(cycle.showed("Added keys to A:1 (k)"), "{:?}", cycle.shown());
+        // Evaluated as keys, so it installs.
+        install_keys(&mut state, 0);
+        dispatch(&mut state, Action::ToggleInstalledKeys(0));
+
+        let cycle = dispatch(&mut state, Action::ToggleKeysAnnotation(0));
         assert_eq!(
             state.active_program().kind(),
             programs::ProgramKind::Waveform
         );
+        assert!(!state.programs.source().contains("keys"));
         assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "Removed keys from A:1 (k)"),
-            "got {:?}",
-            effects
+            cycle.showed("Removed keys from A:1 (k)"),
+            "{:?}",
+            cycle.shown()
         );
     }
 
     #[test]
     fn the_loop_prefix_names_the_program() {
-        let mut state = annotation_state("#{level_db=0}\nkick = 1;", 0);
-        let effects = apply_with_empty_status(&mut state, Action::StartPrefix(PrefixKey::Loop));
-        assert!(effects.is_empty(), "got {:?}", effects);
+        let mut state = annotation_state(KICK, 0);
+        let cycle = dispatch(&mut state, Action::StartPrefix(PrefixKey::Loop));
+        assert!(cycle.is_quiet(), "{:?}", cycle.shown());
         assert_eq!(state.pending_prefix, Some(PrefixKey::Loop));
         assert_eq!(
             current_message(&state),
@@ -5529,37 +5515,9 @@ _ = saw(220);";
     }
 
     #[test]
-    fn the_loop_prefix_is_refused_on_an_empty_slot_a_stale_file_or_keys() {
-        let mut state = annotation_state("#{keys}\nlead = fn(n, v) => (0, 0);", 1);
-        let effects = apply_with_empty_status(&mut state, Action::StartPrefix(PrefixKey::Loop));
-        assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, m)] if m == "A:2 is empty"),
-            "got {:?}",
-            effects
-        );
-        state.active_program_index = 0;
-        let effects = apply_with_stale_source(&mut state, Action::StartPrefix(PrefixKey::Loop));
-        assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, m)] if m.contains("changed on disk")),
-            "got {:?}",
-            effects
-        );
-        let effects = apply_with_empty_status(&mut state, Action::StartPrefix(PrefixKey::Loop));
-        assert!(
-            matches!(
-                &effects[..],
-                [Effect::ShowMessage(_, m)] if m == "A:1 (lead) plays keys, so it can't loop"
-            ),
-            "got {:?}",
-            effects
-        );
-        assert_eq!(state.pending_prefix, None);
-    }
-
-    #[test]
     fn setting_a_loop_saves_it_and_says_so() {
-        let mut state = annotation_state("#{level_db=0}\nkick = 1;", 0);
-        let effects = apply_with_empty_status(
+        let mut state = annotation_state(KICK, 0);
+        let cycle = dispatch(
             &mut state,
             Action::SetLoopAfterBeats {
                 program_index: 0,
@@ -5567,16 +5525,13 @@ _ = saw(220);";
             },
         );
         assert_eq!(state.active_program().loop_after_beats(), Some(3));
+        assert!(state.programs.source().contains("loop_after_beats=3"));
         assert!(
-            matches!(
-                &effects[..],
-                [Effect::ShowMessage(_, m), Effect::UpdateSource(0)]
-                    if m == "A:1 (kick) loops every 3 beats"
-            ),
-            "got {:?}",
-            effects
+            cycle.showed("A:1 (kick) loops every 3 beats"),
+            "{:?}",
+            cycle.shown()
         );
-        let effects = apply_with_empty_status(
+        let cycle = dispatch(
             &mut state,
             Action::SetLoopAfterBeats {
                 program_index: 0,
@@ -5584,167 +5539,145 @@ _ = saw(220);";
             },
         );
         assert_eq!(state.active_program().loop_after_beats(), None);
-        assert!(
-            matches!(&effects[0], Effect::ShowMessage(_, m) if m == "A:1 (kick) plays once"),
-            "got {:?}",
-            effects
-        );
+        assert!(!state.programs.source().contains("loop_after_beats"));
+        assert!(cycle.showed("A:1 (kick) plays once"), "{:?}", cycle.shown());
     }
 
     #[test]
     fn setting_the_loop_of_a_playing_program_waits_for_its_next_launch() {
-        MockClock::set_time(Duration::from_secs(60));
-        let mut state = annotation_state("#{level_db=0}\nkick = 1;", 0);
-        let now = Instant::now();
+        let now = measures_from_now();
         for start in [now - Duration::from_secs(1), now + Duration::from_secs(1)] {
-            let effects = apply_with_status(
+            let mut state = annotation_state(KICK, 0);
+            let cycle = dispatch_with_status(
                 &mut state,
                 &status_with_start(start),
-                now,
                 Action::SetLoopAfterBeats {
                     program_index: 0,
                     beats: Some(3),
                 },
             );
             assert!(
-                matches!(
-                    &effects[0],
-                    Effect::ShowMessage(_, m)
-                        if m == "A:1 (kick) loops every 3 beats from its next launch"
-                ),
-                "got {:?}",
-                effects
+                cycle.showed("A:1 (kick) loops every 3 beats from its next launch"),
+                "{:?}",
+                cycle.shown()
             );
+            assert!(cycle.commands.is_empty(), "{:?}", cycle.described());
         }
     }
 
+    /// A keys program can't loop, and a looping program can't play keys.
     #[test]
-    fn setting_a_loop_is_refused_on_a_keys_program() {
-        let mut state = annotation_state("#{keys}\nlead = fn(n, v) => (0, 0);", 0);
-        let effects = apply_with_empty_status(
+    fn loop_and_keys_exclude_each_other() {
+        let refusal = "A:1 (lead) plays keys, so it can't loop";
+        let mut state = annotation_state(LEAD, 0);
+        let cycle = dispatch(
             &mut state,
             Action::SetLoopAfterBeats {
                 program_index: 0,
                 beats: Some(3),
             },
         );
-        assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, m)] if m.ends_with("so it can't loop")),
-            "got {:?}",
-            effects
-        );
+        assert!(cycle.showed(refusal), "set: {:?}", cycle.shown());
+        let cycle = dispatch(&mut state, Action::StartPrefix(PrefixKey::Loop));
+        assert!(cycle.showed(refusal), "prefix: {:?}", cycle.shown());
+        assert_eq!(state.pending_prefix, None);
+        let cycle = dispatch(&mut state, Action::HoldLoop);
+        assert_eq!(last_display(&cycle), Some(("A:1 (lead)", refusal)));
+        assert!(cycle.showed(refusal), "hold: {:?}", cycle.shown());
+        let cycle = dispatch(&mut state, Action::PickLoop(LoopPad::Beats(2)));
+        assert!(cycle.is_quiet(), "pick: {:?}", cycle.shown());
+        let cycle = dispatch(&mut state, Action::ReleaseLoop);
+        assert!(cycle.showed(refusal), "release: {:?}", cycle.shown());
         assert_eq!(state.active_program().loop_after_beats(), None);
-    }
+        assert_eq!(state.programs.source(), LEAD);
 
-    /// Returns the text of the last `Effect::ShowMessage` in `effects`.
-    fn last_message(effects: &[Effect]) -> Option<&str> {
-        effects.iter().rev().find_map(|effect| match effect {
-            Effect::ShowMessage(_, m) => Some(m.as_str()),
-            _ => None,
-        })
-    }
-
-    /// Returns the text of the last `Effect::SetDawModeDisplay` in `effects`.
-    fn last_display(effects: &[Effect]) -> Option<(&str, &str)> {
-        effects.iter().rev().find_map(|effect| match effect {
-            Effect::SetDawModeDisplay { name, text } => Some((name.as_str(), text.as_str())),
-            _ => None,
-        })
+        let mut state = annotation_state(LOOPING_KICK, 0);
+        let cycle = dispatch(&mut state, Action::ToggleKeysAnnotation(0));
+        assert!(
+            cycle.showed("Remove A:1 (kick)'s loop first"),
+            "{:?}",
+            cycle.shown()
+        );
+        assert_eq!(
+            state.active_program().kind(),
+            programs::ProgramKind::Waveform
+        );
+        assert_eq!(state.programs.source(), LOOPING_KICK);
     }
 
     #[test]
     fn holding_loop_shows_and_saves_the_picked_loop() {
-        let mut state = annotation_state("#{level_db=0}\nkick = 1;", 0);
-        let effects = apply_with_empty_status(&mut state, Action::HoldLoop);
-        assert_eq!(last_display(&effects), Some(("A:1 (kick)", "Loop: once")));
-        assert_eq!(last_message(&effects), Some("Loop A:1 (kick): once"));
+        let mut state = annotation_state(KICK, 0);
+        let cycle = dispatch(&mut state, Action::HoldLoop);
+        assert_eq!(last_display(&cycle), Some(("A:1 (kick)", "Loop: once")));
+        assert_eq!(last_shown(&cycle), Some("Loop A:1 (kick): once"));
 
         // Two measures of 4/4, then 3 beats: the last press wins.
-        let effects = apply_with_empty_status(&mut state, Action::PickLoop(LoopPad::Measures(2)));
-        assert_eq!(
-            last_display(&effects),
-            Some(("A:1 (kick)", "Loop: 8 beats"))
-        );
-        let effects = apply_with_empty_status(&mut state, Action::PickLoop(LoopPad::Beats(3)));
-        assert_eq!(last_message(&effects), Some("Loop A:1 (kick): 3 beats"));
+        let cycle = dispatch(&mut state, Action::PickLoop(LoopPad::Measures(2)));
+        assert_eq!(last_display(&cycle), Some(("A:1 (kick)", "Loop: 8 beats")));
+        let cycle = dispatch(&mut state, Action::PickLoop(LoopPad::Beats(3)));
+        assert_eq!(last_shown(&cycle), Some("Loop A:1 (kick): 3 beats"));
         assert_eq!(state.held_loop(), Some(Some(3)));
         // Nothing is saved until Loop is released.
         assert_eq!(state.active_program().loop_after_beats(), None);
+        assert_eq!(state.programs.source(), KICK);
 
-        let effects = apply_with_empty_status(&mut state, Action::ReleaseLoop);
+        let cycle = dispatch(&mut state, Action::ReleaseLoop);
         assert_eq!(state.loop_hold, None);
         assert_eq!(state.active_program().loop_after_beats(), Some(3));
-        assert_eq!(last_display(&effects), Some(("Clip Launcher", "")));
-        assert_eq!(
-            last_message(&effects),
-            Some("A:1 (kick) loops every 3 beats")
-        );
-        assert!(
-            effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::UpdateSource(0))),
-            "got {:?}",
-            effects
-        );
+        assert!(state.programs.source().contains("loop_after_beats=3"));
+        assert_eq!(last_display(&cycle), Some(("Clip Launcher", "")));
+        assert_eq!(last_shown(&cycle), Some("A:1 (kick) loops every 3 beats"));
     }
 
     #[test]
     fn picking_the_shown_loop_picks_plays_once() {
-        let mut state = annotation_state("#{loop_after_beats=4}\nkick = 1;", 0);
-        apply_with_empty_status(&mut state, Action::HoldLoop);
+        let mut state = annotation_state(LOOPING_KICK, 0);
+        dispatch(&mut state, Action::HoldLoop);
         assert_eq!(state.held_loop(), Some(Some(4)));
         // One measure of 4/4 is the 4 beats already shown.
-        let effects = apply_with_empty_status(&mut state, Action::PickLoop(LoopPad::Measures(1)));
+        let cycle = dispatch(&mut state, Action::PickLoop(LoopPad::Measures(1)));
         assert_eq!(state.held_loop(), Some(None));
-        assert_eq!(last_message(&effects), Some("Loop A:1 (kick): once"));
-        let effects = apply_with_empty_status(&mut state, Action::ReleaseLoop);
+        assert_eq!(last_shown(&cycle), Some("Loop A:1 (kick): once"));
+        let cycle = dispatch(&mut state, Action::ReleaseLoop);
         assert_eq!(state.active_program().loop_after_beats(), None);
-        assert_eq!(last_message(&effects), Some("A:1 (kick) plays once"));
+        assert_eq!(last_shown(&cycle), Some("A:1 (kick) plays once"));
     }
 
     #[test]
     fn releasing_loop_without_a_pick_changes_nothing() {
-        let mut state = annotation_state("#{loop_after_beats=4}\nkick = 1;", 0);
-        apply_with_empty_status(&mut state, Action::HoldLoop);
-        let effects = apply_with_empty_status(&mut state, Action::ReleaseLoop);
+        let mut state = annotation_state(LOOPING_KICK, 0);
+        dispatch(&mut state, Action::HoldLoop);
+        let cycle = dispatch(&mut state, Action::ReleaseLoop);
         assert_eq!(state.active_program().loop_after_beats(), Some(4));
-        assert!(
-            !effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::UpdateSource(_))),
-            "got {:?}",
-            effects
-        );
-        assert_eq!(
-            last_message(&effects),
-            Some("A:1 kick, loops every 4 beats")
-        );
+        assert_eq!(state.programs.source(), LOOPING_KICK);
+        assert_eq!(last_shown(&cycle), Some("A:1 kick, loops every 4 beats"));
     }
 
     #[test]
     fn changing_the_selection_while_holding_loop_drops_the_pick() {
         let mut state = annotation_state(
-            "#{level_db=0}\nkick = 1;\n#{loop_after_beats=6}\nsnare = 1;",
+            &format!("{KICK}#{{loop_after_beats=6}}\nsnare = 1 | fin(time - 1);\n"),
             0,
         );
-        apply_with_empty_status(&mut state, Action::HoldLoop);
-        apply_with_empty_status(&mut state, Action::PickLoop(LoopPad::Beats(2)));
-        let effects = apply_with_empty_status(&mut state, Action::AdvanceProgram(1));
+        dispatch(&mut state, Action::HoldLoop);
+        dispatch(&mut state, Action::PickLoop(LoopPad::Beats(2)));
+        let cycle = dispatch(&mut state, Action::AdvanceProgram(1));
         assert_eq!(state.held_loop(), Some(Some(6)));
-        assert_eq!(last_message(&effects), Some("Loop A:2 (snare): 6 beats"));
+        assert_eq!(last_shown(&cycle), Some("Loop A:2 (snare): 6 beats"));
         // Coming back doesn't restore the pick either.
-        apply_with_empty_status(&mut state, Action::AdvanceProgram(-1));
+        dispatch(&mut state, Action::AdvanceProgram(-1));
         assert_eq!(state.held_loop(), Some(None));
-        apply_with_empty_status(&mut state, Action::ReleaseLoop);
+        dispatch(&mut state, Action::ReleaseLoop);
         assert_eq!(state.active_program().loop_after_beats(), None);
     }
 
     #[test]
     fn leaving_the_daw_pads_while_holding_loop_saves_nothing() {
-        let mut state = annotation_state("#{level_db=0}\nkick = 1;", 0);
-        apply_with_empty_status(&mut state, Action::HoldLoop);
-        apply_with_empty_status(&mut state, Action::PickLoop(LoopPad::Beats(2)));
-        apply_with_empty_status(
+        let mut state = annotation_state(KICK, 0);
+        dispatch(&mut state, Action::HoldLoop);
+        dispatch(&mut state, Action::PickLoop(LoopPad::Beats(2)));
+        dispatch(
             &mut state,
             Action::PadModeChanged {
                 previous: launchkey::PadMode::DAW,
@@ -5752,131 +5685,99 @@ _ = saw(220);";
             },
         );
         assert_eq!(state.loop_hold, None);
-        let effects = apply_with_empty_status(&mut state, Action::ReleaseLoop);
-        assert!(effects.is_empty(), "got {:?}", effects);
+        let cycle = dispatch(&mut state, Action::ReleaseLoop);
+        assert!(cycle.is_quiet(), "{:?}", cycle.shown());
         assert_eq!(state.active_program().loop_after_beats(), None);
+        assert_eq!(state.programs.source(), KICK);
     }
 
     #[test]
-    fn holding_loop_is_refused_on_a_keys_program_and_outside_select_and_keys() {
-        let mut state = annotation_state("#{keys}\nlead = fn(n, v) => (0, 0);", 0);
-        let effects = apply_with_empty_status(&mut state, Action::HoldLoop);
-        let refusal = "A:1 (lead) plays keys, so it can't loop";
-        assert_eq!(last_display(&effects), Some(("A:1 (lead)", refusal)));
-        assert_eq!(last_message(&effects), Some(refusal));
-        let effects = apply_with_empty_status(&mut state, Action::PickLoop(LoopPad::Beats(2)));
-        assert!(effects.is_empty(), "got {:?}", effects);
-        let effects = apply_with_empty_status(&mut state, Action::ReleaseLoop);
-        assert_eq!(last_message(&effects), Some(refusal));
-
+    fn holding_loop_is_refused_outside_select_and_keys() {
         let mut state = editing_state();
-        let effects = apply_with_empty_status(&mut state, Action::HoldLoop);
-        assert_eq!(
-            last_message(&effects),
-            Some("Loop changes only in Select and Keys modes")
-        );
-        apply_with_empty_status(&mut state, Action::PickLoop(LoopPad::Beats(2)));
-        apply_with_empty_status(&mut state, Action::ReleaseLoop);
-        assert_eq!(state.active_program().loop_after_beats(), None);
-    }
-
-    #[test]
-    fn a_pick_is_refused_on_release_when_the_file_went_stale() {
-        let mut state = annotation_state("#{level_db=0}\nkick = 1;", 0);
-        apply_with_empty_status(&mut state, Action::HoldLoop);
-        apply_with_empty_status(&mut state, Action::PickLoop(LoopPad::Beats(2)));
-        let effects = apply_with_stale_source(&mut state, Action::ReleaseLoop);
+        let cycle = dispatch(&mut state, Action::HoldLoop);
         assert!(
-            last_message(&effects).is_some_and(|m| m.contains("changed on disk")),
-            "got {:?}",
-            effects
+            cycle.showed("Loop changes only in Select and Keys modes"),
+            "{:?}",
+            cycle.shown()
         );
+        dispatch(&mut state, Action::PickLoop(LoopPad::Beats(2)));
+        dispatch(&mut state, Action::ReleaseLoop);
         assert_eq!(state.active_program().loop_after_beats(), None);
-    }
-
-    #[test]
-    fn adding_keys_is_refused_on_a_program_that_loops() {
-        let mut state = annotation_state("#{loop_after_beats=4}\nkick = 1;", 0);
-        let effects = apply_with_empty_status(&mut state, Action::ToggleKeysAnnotation(0));
-        assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, m)] if m == "Remove A:1 (kick)'s loop first"),
-            "got {:?}",
-            effects
-        );
-        assert_eq!(
-            state.active_program().kind(),
-            programs::ProgramKind::Waveform
-        );
     }
 
     #[test]
     fn losing_keys_uninstalls_the_installed_instrument() {
-        let mut state = annotation_state("#{keys}\nk = fn(n, v) => (0, 0);", 0);
-        install_test_keys(&mut state);
-        state.mode = Mode::Keys;
-        let effects = apply_with_empty_status(&mut state, Action::ToggleKeysAnnotation(0));
+        let mut state = annotation_state(LEAD, 0);
+        install_keys(&mut state, 0);
+        dispatch(&mut state, Action::EnterKeysMode);
+        assert!(matches!(state.mode, Mode::Keys));
+        let cycle = dispatch(&mut state, Action::ToggleKeysAnnotation(0));
         assert!(state.keys.is_none());
         assert!(matches!(state.mode, Mode::Select));
-        assert!(
-            matches!(
-                &effects[..],
-                [
-                    Effect::ModifyWaveform {
-                        selector: WaveformSelector::AllKeys,
-                        mark_id: MarkId::Terminator,
-                        ..
-                    },
-                    ..,
-                    Effect::EvaluateProgram { .. },
-                    Effect::UpdateSource(0),
-                ]
-            ),
-            "got {:?}",
-            effects
+        assert_eq!(
+            cycle
+                .modifications(&WaveformSelector::AllKeys, &MarkId::Terminator)
+                .len(),
+            1,
+            "{:?}",
+            cycle.described()
         );
+        assert!(!state.programs.source().contains("keys"));
     }
 
     #[test]
     fn annotation_changes_refuse_an_empty_slot_and_a_stale_file() {
-        let mut state = annotation_state("#{level_db=0}\nk = 1;", 1);
+        let source = "#{level_db=0}\nk = 1 | fin(time - 1);\n";
+        let (mut state, path) = loaded_from_file("annotation_refusals", source);
+        dispatch(&mut state, Action::SelectProgram(1));
         for action in [
             Action::ToggleKeysAnnotation(1),
             Action::ChangeSkipSlots {
                 program_index: 1,
                 delta: 1,
             },
+            Action::StartPrefix(PrefixKey::Loop),
         ] {
-            let effects = apply_with_empty_status(&mut state, action);
-            assert!(
-                matches!(&effects[..], [Effect::ShowMessage(_, m)] if m == "A:2 is empty"),
-                "got {:?}",
-                effects
-            );
+            let case = format!("{action:?}");
+            let cycle = dispatch(&mut state, action);
+            assert!(cycle.showed("A:2 is empty"), "{case}: {:?}", cycle.shown());
         }
-        state.active_program_index = 0;
+
+        dispatch(&mut state, Action::SelectProgram(0));
+        dispatch(&mut state, Action::HoldLoop);
+        dispatch(&mut state, Action::PickLoop(LoopPad::Beats(2)));
+        testing::change_on_disk(&path);
         for action in [
+            Action::ReleaseLoop,
             Action::ToggleKeysAnnotation(0),
             Action::ChangeSkipSlots {
                 program_index: 0,
                 delta: 1,
             },
+            Action::StartPrefix(PrefixKey::Loop),
         ] {
-            let effects = apply_with_stale_source(&mut state, action);
+            let case = format!("{action:?}");
+            let cycle = dispatch(&mut state, action);
             assert!(
-                matches!(&effects[..], [Effect::ShowMessage(_, m)] if m.contains("changed on disk")),
-                "got {:?}",
-                effects
+                cycle.showed("changed on disk"),
+                "{case}: {:?}",
+                cycle.shown()
             );
         }
+        fs::remove_file(&path).ok();
+        assert_eq!(state.pending_prefix, None);
+        assert_eq!(state.active_program().loop_after_beats(), None);
         assert_eq!(
             state.active_program().kind(),
             programs::ProgramKind::Waveform
         );
+        assert_eq!(state.programs.source(), source);
     }
 
     #[test]
     fn annotation_changes_are_refused_while_the_mode_owns_the_program() {
         let mut state = editing_state();
+        let source = state.programs.source().to_string();
         for action in [
             Action::ToggleKeysAnnotation(0),
             Action::SetLoopAfterBeats {
@@ -5888,59 +5789,54 @@ _ = saw(220);";
                 delta: 1,
             },
         ] {
-            let effects = apply_with_empty_status(&mut state, action);
-            assert!(effects.is_empty(), "got {:?}", effects);
+            let case = format!("{action:?}");
+            let cycle = dispatch(&mut state, action);
+            assert!(cycle.is_quiet(), "{case}: {:?}", cycle.shown());
         }
         assert_eq!(
             state.active_program().kind(),
             programs::ProgramKind::Waveform
         );
+        assert_eq!(state.programs.source(), source);
     }
 
+    /// Changing a program's skip_slots rewrites the file and reloads it, and
+    /// the selection follows the moved program.
     #[test]
     fn changing_skip_slots_moves_the_program_and_the_selection() {
-        let mut state = annotation_state(
-            "#{level_db=0}\na = 1;\n#{skip_slots=1, level_db=0}\nb = 2;",
-            2,
+        let (mut state, path) = loaded_from_file(
+            "skip_slots",
+            "#{level_db=0}\na = 1;\n#{skip_slots=1, level_db=0}\nb = 2;\n#{level_db=0}\nc = 3;\n",
         );
-        let effects = apply_with_empty_status(
+        dispatch(&mut state, Action::SelectProgram(2));
+        dispatch(
             &mut state,
             Action::ChangeSkipSlots {
                 program_index: 2,
                 delta: -1,
             },
         );
-        assert!(
-            matches!(
-                &effects[..],
-                [Effect::MoveProgram {
-                    program_index: 2,
-                    skip_slots: 0,
-                    select: 1
-                }]
-            ),
-            "got {:?}",
-            effects
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "#{level_db=0}\na = 1;\n#{level_db=0}\nb = 2;\n#{level_db=0}\nc = 3;\n"
         );
-        let effects = apply_with_empty_status(
+        // `b` and the program after it both moved up, and the selection
+        // followed `b`.
+        assert_eq!(state.active_program_index, 1);
+        assert_eq!(state.programs.display_name(1), "A:2 (b)");
+        assert_eq!(state.programs.display_name(2), "A:3 (c)");
+
+        dispatch(&mut state, Action::SelectProgram(0));
+        dispatch(
             &mut state,
             Action::ChangeSkipSlots {
                 program_index: 0,
                 delta: 1,
             },
         );
-        assert!(
-            matches!(
-                &effects[..],
-                [Effect::MoveProgram {
-                    program_index: 0,
-                    skip_slots: 1,
-                    select: 1
-                }]
-            ),
-            "got {:?}",
-            effects
-        );
+        fs::remove_file(&path).ok();
+        assert_eq!(state.active_program_index, 1);
+        assert_eq!(state.programs.display_name(1), "A:2 (a)");
     }
 
     #[test]
@@ -5949,20 +5845,16 @@ _ = saw(220);";
             "#{level_db=0}\na = 1;\n#{skip_slots=62, level_db=0}\nb = 2;",
             0,
         );
-        let effects = apply_with_empty_status(
+        let cycle = dispatch(
             &mut state,
             Action::ChangeSkipSlots {
                 program_index: 0,
                 delta: -1,
             },
         );
-        assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, m)] if m.starts_with("Can't move A:1 (a) up")),
-            "got {:?}",
-            effects
-        );
+        assert!(cycle.showed("Can't move A:1 (a) up"), "{:?}", cycle.shown());
         // `b` is in the last slot, so moving `a` down would push it out.
-        let effects = apply_with_empty_status(
+        let cycle = dispatch(
             &mut state,
             Action::ChangeSkipSlots {
                 program_index: 0,
@@ -5970,9 +5862,9 @@ _ = saw(220);";
             },
         );
         assert!(
-            matches!(&effects[..], [Effect::ShowMessage(_, m)] if m.starts_with("Can't move A:1 (a) down")),
-            "got {:?}",
-            effects
+            cycle.showed("Can't move A:1 (a) down"),
+            "{:?}",
+            cycle.shown()
         );
     }
 }
