@@ -94,6 +94,9 @@ pub struct Loaded {
     /// The indexes of the programs whose evaluation failed, with their
     /// diagnostics, in slot order.
     pub failed: Vec<(usize, Vec<Diagnostic>)>,
+    /// The indexes of the programs that evaluated with warnings, with those
+    /// warnings, in slot order.
+    pub warned: Vec<(usize, Vec<Diagnostic>)>,
 }
 
 /// Checks and evaluates the program `input` describes.
@@ -181,6 +184,7 @@ pub fn load(
     let mut context = environment.base_context();
     let mut evaluated = 0;
     let mut failed = Vec::new();
+    let mut warned = Vec::new();
     for index in order {
         let input = set.evaluation_input(index);
         if let Ok(entries) = &mut context
@@ -199,18 +203,19 @@ pub fn load(
             // it as it would for this program alone.
             Err(_) => environment.evaluate_program(&input),
         });
-        // TODO the warnings of a program that evaluates are dropped, including
-        // slider warnings (a clamped saved value, an unreached listing), so
-        // they only show once the program is evaluated again.
-        if let Err(diagnostics) = set.record(index, input.text.into(), outcome) {
-            failed.push((index, diagnostics));
+        match set.record(index, input.text.into(), outcome) {
+            Ok(warnings) if !warnings.is_empty() => warned.push((index, warnings)),
+            Ok(_) => {}
+            Err(diagnostics) => failed.push((index, diagnostics)),
         }
     }
     failed.sort_by_key(|(index, _)| *index);
+    warned.sort_by_key(|(index, _)| *index);
     Ok(Loaded {
         set,
         warning,
         failed,
+        warned,
     })
 }
 
