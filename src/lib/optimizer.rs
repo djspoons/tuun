@@ -246,7 +246,11 @@ where
                 (a, b) => BinaryOp(BinaryOperator::Add, Box::new(a), Box::new(b)),
             }
         }
-        BinaryOp(BinaryOperator::Subtract, a, b) => optimize(BinaryOp(
+        // A difference is simplified as adding the product with -1, so that
+        // constants fold and Fins combine. If the result is still that sum, it
+        // goes back to a difference, which takes one pass over the samples
+        // rather than two.
+        BinaryOp(BinaryOperator::Subtract, a, b) => match optimize(BinaryOp(
             BinaryOperator::Add,
             a,
             Box::new(optimize(BinaryOp(
@@ -254,7 +258,15 @@ where
                 b,
                 Box::new(Const(-1.0)),
             ))),
-        )),
+        )) {
+            BinaryOp(BinaryOperator::Add, a, b) => match *b {
+                BinaryOp(BinaryOperator::Multiply, negated, minus_one) if matches!(*minus_one, Const(c) if c == -1.0) => {
+                    BinaryOp(BinaryOperator::Subtract, a, negated)
+                }
+                b => BinaryOp(BinaryOperator::Add, a, Box::new(b)),
+            },
+            w => w,
+        },
         BinaryOp(BinaryOperator::Merge, a, b) => {
             match (optimize(*a), optimize(*b)) {
                 // Merge yields the longer of the two inputs.
@@ -1197,6 +1209,55 @@ mod tests {
             Noise,
         );
         assert_eq!(optimize(marked.clone()), marked);
+    }
+
+    fn op(op: BinaryOperator, a: Waveform<()>, b: Waveform<()>) -> Waveform<()> {
+        BinaryOp(op, Box::new(a), Box::new(b))
+    }
+
+    #[test]
+    fn a_difference_that_remains_is_a_subtract() {
+        let difference = op(BinaryOperator::Subtract, Time(()), Noise);
+        assert_eq!(optimize(difference.clone()), difference);
+        // Also inside a shared waveform and its body.
+        let nested = shared(
+            0,
+            difference.clone(),
+            op(BinaryOperator::Subtract, reference(0), reference(0)),
+        );
+        assert_eq!(optimize(nested.clone()), nested);
+        // Adding a constant to a difference leaves the difference.
+        let plus_three = op(BinaryOperator::Add, difference.clone(), Const(3.0));
+        assert_eq!(optimize(plus_three.clone()), plus_three);
+        // Scaling a difference leaves the difference.
+        let scaled = op(BinaryOperator::Multiply, difference, Const(2.0));
+        assert_eq!(optimize(scaled.clone()), scaled);
+    }
+
+    #[test]
+    fn a_difference_is_simplified_as_a_sum() {
+        let negated = op(BinaryOperator::Multiply, Noise, Const(-1.0));
+        // Subtracting a constant adds its negation.
+        assert_eq!(
+            optimize(op(BinaryOperator::Subtract, Time(()), Const(1.0))),
+            op(BinaryOperator::Add, Time(()), Const(-1.0))
+        );
+        // Subtracting from a constant folds that constant with others.
+        let from_two = op(BinaryOperator::Subtract, Const(2.0), Noise);
+        assert_eq!(
+            optimize(op(BinaryOperator::Add, from_two, Const(3.0))),
+            op(BinaryOperator::Add, negated.clone(), Const(5.0))
+        );
+        // Fins that end together combine.
+        let fin = |waveform| Fin {
+            length: Box::new(op(BinaryOperator::Add, Time(()), Const(-1.0))),
+            waveform: Box::new(waveform),
+            state: (),
+        };
+        assert_eq!(
+            optimize(op(BinaryOperator::Subtract, fin(Time(())), fin(Noise))),
+            fin(op(BinaryOperator::Add, negated, Time(())))
+        );
     }
 
     #[test]
