@@ -623,9 +623,7 @@ impl<'a> Generator<'a> {
             Some(f) => {
                 // Make sure that any element where we apply `op` is initialized.
                 out[a_len..len].fill(0.0);
-                for x in out[..len].iter_mut() {
-                    *x = op.apply(*x, f);
-                }
+                op.apply_const_in_place(&mut out[..len], f);
                 // In theory, we need to advance `b`, but that's a no-op given that it's a Const
                 len
             }
@@ -646,9 +644,7 @@ impl<'a> Generator<'a> {
                 if b_len < len {
                     b_out[b_len..len].fill(0.0);
                 }
-                for (i, x) in out[..len].iter_mut().enumerate() {
-                    *x = op.apply(*x, b_out[i]);
-                }
+                op.apply_in_place(&mut out[..len], &b_out[..len]);
                 len
             }
         }

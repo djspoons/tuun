@@ -65,6 +65,46 @@ impl BinaryOperator {
             }
         }
     }
+
+    /// Replaces each sample of `out` with the operator applied to it and the
+    /// sample of `b` at the same position, as [`BinaryOperator::apply`] does.
+    ///
+    /// Samples of `out` past the end of `b` are left unchanged.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use tuun::waveform::BinaryOperator;
+    ///
+    /// // `out` holds the left-hand operand.
+    /// let mut out = [3.0, 1.0];
+    /// BinaryOperator::Subtract.apply_in_place(&mut out, &[1.0, 2.0]);
+    /// assert_eq!(out, [2.0, -1.0]);
+    /// ```
+    pub fn apply_in_place(&self, out: &mut [f32], b: &[f32]) {
+        // The common operators are matched outside the loop so that it can
+        // be vectorized.
+        let pairs = out.iter_mut().zip(b);
+        match self {
+            BinaryOperator::Add | BinaryOperator::Merge => pairs.for_each(|(x, b)| *x += b),
+            BinaryOperator::Subtract => pairs.for_each(|(x, b)| *x -= b),
+            BinaryOperator::Multiply => pairs.for_each(|(x, b)| *x *= b),
+            _ => pairs.for_each(|(x, b)| *x = self.apply(*x, *b)),
+        }
+    }
+
+    /// Replaces each sample of `out` with the operator applied to it and `b`,
+    /// as [`BinaryOperator::apply`] does.
+    pub fn apply_const_in_place(&self, out: &mut [f32], b: f32) {
+        // As in `apply_in_place`.
+        let samples = out.iter_mut();
+        match self {
+            BinaryOperator::Add | BinaryOperator::Merge => samples.for_each(|x| *x += b),
+            BinaryOperator::Subtract => samples.for_each(|x| *x -= b),
+            BinaryOperator::Multiply => samples.for_each(|x| *x *= b),
+            _ => samples.for_each(|x| *x = self.apply(*x, b)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -859,6 +899,35 @@ where
         Shared { waveform, body, .. } => {
             substitute(waveform, mark_id, new_waveform);
             substitute(body, mark_id, new_waveform);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applying_in_place_agrees_with_apply() {
+        use BinaryOperator::*;
+        // Bit patterns, so that NaNs compare equal.
+        let bits = |samples: &[f32]| samples.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        // Includes a zero divisor, non-positive logarithm arguments, and a
+        // negative base with a fractional exponent.
+        let a = [3.0, -2.0, 0.0, 0.5, 8.0];
+        let b = [2.0, 0.0, -1.5, 4.0, 2.0];
+        for op in [Add, Subtract, Multiply, Divide, Merge, Power, Log] {
+            let expected: Vec<f32> = a.iter().zip(&b).map(|(&x, &y)| op.apply(x, y)).collect();
+            let mut out = a;
+            op.apply_in_place(&mut out, &b);
+            assert_eq!(bits(&out), bits(&expected), "{:?}", op);
+
+            for y in b {
+                let expected: Vec<f32> = a.iter().map(|&x| op.apply(x, y)).collect();
+                let mut out = a;
+                op.apply_const_in_place(&mut out, y);
+                assert_eq!(bits(&out), bits(&expected), "{:?} with {}", op, y);
+            }
         }
     }
 }
