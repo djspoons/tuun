@@ -463,8 +463,14 @@ impl InputHandler {
 mod tests {
     use super::*;
     use crate::actions::{Action, AppState};
+    use crate::expr;
+    use crate::programs::{Evaluated, KeysInstrument, Outcome, Plays};
     use crate::recorder;
+    use crate::sequencer;
+    use crate::slider;
+    use crate::waveform::Waveform;
     use sdl2::keyboard::{Mod, Scancode};
+    use std::sync::Arc;
 
     fn test_state(mode: Mode) -> AppState {
         let mut state = AppState::from_source(
@@ -1092,5 +1098,69 @@ mod tests {
             "expected EvaluateAndLeaveEditMode playing now, got {:?}",
             actions
         );
+    }
+
+    /// Cmd+Return in Select mode plays a program whose last evaluation gave
+    /// a waveform or a sequence, and otherwise says that it can't.
+    #[test]
+    fn select_mode_cmd_return_plays_only_a_waveform_or_a_sequence() {
+        let mut state = AppState::from_source(
+            "#{level_db=0}\n_ = w;\n#{level_db=0}\n_ = s;\n#{keys}\nk = f;\n\
+             #{level_db=0}\n_ = unevaluated;"
+                .to_string(),
+            std::path::PathBuf::new(),
+        )
+        .expect("test source should parse");
+        let stand_ins = [
+            Plays::Waveform(Waveform::Const(1.0), Arc::default()),
+            Plays::Sequence(sequencer::Sequence {
+                steps: vec![(1.0, 0..1)],
+                step_waveform: Waveform::Const(1.0),
+                step_marks: Arc::default(),
+            }),
+            Plays::KeysInstrument(KeysInstrument {
+                function: expr::SourceExpr::float(1.0),
+                listings: slider::Listings::new(|_| None),
+            }),
+        ];
+        for (index, plays) in stand_ins.into_iter().enumerate() {
+            let text = state.programs.programs()[index].text().into();
+            let evaluated = Evaluated {
+                plays,
+                sliders: Vec::new(),
+            };
+            state
+                .programs
+                .record(index, text, Outcome::Evaluated(evaluated, Vec::new()))
+                .expect("the evaluation is recorded");
+        }
+        let handler = InputHandler::new(false, 800, 600);
+        for (case, index, plays) in [
+            ("waveform", 0, true),
+            ("sequence", 1, true),
+            ("keys", 2, false),
+            ("unevaluated", 3, false),
+        ] {
+            state.active_program_index = index;
+            let actions =
+                handler.classify_keydown(Some(Scancode::Return), Mod::LGUIMOD, false, &state);
+            let played = matches!(
+                actions.as_deref(),
+                Some([Action::PlayProgram {
+                    program_index,
+                    launch: Launch::Now,
+                }]) if *program_index == index
+            );
+            let refused = matches!(
+                actions.as_deref(),
+                Some([Action::ShowMessage(message)])
+                    if message.contains(&state.programs.display_name(index))
+            );
+            assert!(
+                if plays { played } else { refused },
+                "{case}: {:?}",
+                actions
+            );
+        }
     }
 }
