@@ -746,13 +746,7 @@ pub fn apply(state: &mut AppState, ctx: &Context, action: Action) -> Vec<Effect>
         Action::PlayProgram {
             program_index,
             launch,
-        } => {
-            if state.keys.as_ref().is_some_and(|k| k.id == program_index) {
-                vec![]
-            } else {
-                launch_effects(state, program_index, launch)
-            }
-        }
+        } => launch_effects(state, program_index, launch),
         Action::StopProgram(i) => stop_program_effects(state, ctx, i),
         Action::RemovePendingProgram(i) => remove_pending_effects(state, ctx, i),
         Action::ToggleProgramPlayback(i) => {
@@ -761,8 +755,6 @@ pub fn apply(state: &mut AppState, ctx: &Context, action: Action) -> Vec<Effect>
                 .has_active(ctx.now, &WaveformSelector::ProgramPlayback(i))
             {
                 stop_program_effects(state, ctx, i)
-            } else if state.keys.as_ref().is_some_and(|k| k.id == i) {
-                vec![]
             } else {
                 launch_effects(state, i, Launch::Now)
             }
@@ -773,8 +765,6 @@ pub fn apply(state: &mut AppState, ctx: &Context, action: Action) -> Vec<Effect>
                 .has_pending(ctx.now, &WaveformSelector::ProgramPlayback(i))
             {
                 remove_pending_effects(state, ctx, i)
-            } else if state.keys.as_ref().is_some_and(|k| k.id == i) {
-                vec![]
             } else {
                 launch_effects(state, i, Launch::Pending)
             }
@@ -1265,13 +1255,12 @@ fn refused_by_processing(state: &AppState, action: &Action) -> Option<Vec<Effect
 
 /// Returns the effects of the Play transport press outside Record mode: queue
 /// the active program at the next measure, unless its playback is already
-/// pending or it is the installed keys program.
+/// pending.
 fn transport_play_effects(state: &AppState, ctx: &Context) -> Vec<Effect> {
     let i = state.active_program_index;
     if ctx
         .status
         .has_pending(ctx.now, &WaveformSelector::ProgramPlayback(i))
-        || state.keys.as_ref().is_some_and(|k| k.id == i)
     {
         vec![]
     } else {
@@ -4035,38 +4024,6 @@ mod tests {
                 "{case}: {:?}",
                 cycle.described()
             );
-        }
-    }
-
-    /// No way of starting or queuing a program plays the installed keys
-    /// instrument.
-    #[test]
-    fn launching_leaves_the_keys_instrument_alone() {
-        for (case, action) in [
-            (
-                "play now",
-                Action::PlayProgram {
-                    program_index: 1,
-                    launch: Launch::Now,
-                },
-            ),
-            (
-                "play pending",
-                Action::PlayProgram {
-                    program_index: 1,
-                    launch: Launch::Pending,
-                },
-            ),
-            ("toggle", Action::ToggleProgramPlayback(1)),
-            ("pending toggle", Action::ToggleProgramPendingPlayback(1)),
-            ("transport play", Action::Transport(Transport::Play)),
-        ] {
-            let t0 = measures_from_now();
-            let mut state = loaded(KEYS_SOURCE);
-            install_keys(&mut state, 1);
-            dispatch(&mut state, Action::SelectProgram(1));
-            let cycle = dispatch_at(&mut state, t0, 1.0, action);
-            assert!(cycle.is_quiet(), "{case}: {:?}", cycle.described());
         }
     }
 
