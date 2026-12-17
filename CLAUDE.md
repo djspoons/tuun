@@ -29,6 +29,7 @@ Never put the user’s email or name in network requests (headers, URLs, payload
 ## Build & Test Verification
 - After any Rust code changes, run `cargo build`, `cargo build --benches`, `cargo test`, `cargo fmt`, and `cargo clippy` before declaring work complete. Also run `cargo test --no-default-features --features wasm --lib wasm::` so that wasm tests are checked. (Benches are not compiled by `cargo build` or `cargo test`, so they break silently without the `--benches` check.)
 - For Jekyll/Ruby changes, run `bundle exec jekyll build` to verify clean build.
+- A change to Launchkey handling needs manual testing against the hardware; say so when presenting the change.
 
 ## Primary Stack
 - Main language: Rust (use idiomatic patterns, prefer `Result` over panics, run `cargo fmt` and `cargo clippy` after each change).
@@ -37,10 +38,11 @@ Never put the user’s email or name in network requests (headers, URLs, payload
 ## Rust Style
 
 ### Testing
-- A unit test depends only on the module it tests and that module's dependencies: a test shouldn't introduce additional dependencies unless they are fixtures or other testing infrastructure. When a needs something from another module, it defines its own stand-in rather than using the real one. Then a change elsewhere can't break it.
-- Integration tests may use the real thing. Tests whose purpose is checking how parts work together can use the real built-ins, prelude and std. Examples are the soundness fuzzer (checker vs. evaluation) and the std-library checks. They're expected to change when the language changes.
-- Name fixtures for their role, and don't copy production definitions.
+Before writing, rewriting, merging, moving or deleting a test, read [agents/testing.md](agents/testing.md): the checklist a test must pass, the actions allowed on existing tests, and how to run a pass over a test module. In short:
+- A test checks behavior through the most stable test interface that can observe it: Tuun source text and `Waveform` values over `pub` functions and internal types.
+- A test may use a test utility (the parser, `Display`) from any module. A unit test replaces behavioral dependencies (the prelude, `lib/`, particular built-ins) with stand-ins named for their role, not copies of production definitions. Integration tests, such as the soundness fuzzer and the std-library checks, may use the real built-ins, prelude and std, and are expected to change when the language changes.
 - Tuun source embedded in Rust needs a test that evaluates it in its real scope.
+- UI behavior is tested through the dispatch cycle (actions dispatched into an `EffectRunner`), not through `Effect` values, except for `ShowMessage` and Launchkey effects.
 
 ### Code Aesthetics
 
