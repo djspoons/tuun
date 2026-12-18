@@ -149,34 +149,49 @@ impl Messages {
 mod tests {
     use super::*;
 
+    /// A post replaces the current message unless the current one is more
+    /// severe and was posted in the same batch.
     #[test]
-    fn less_severe_post_in_same_batch_keeps_current() {
-        let mut messages = Messages::default();
-        messages.begin_batch();
-        messages.post(Severity::Warning, "File changed on disk");
-        messages.post(Severity::Info, "Playing");
-        assert_eq!(messages.current().unwrap().text, "File changed on disk");
-    }
-
-    #[test]
-    fn equal_or_more_severe_post_in_same_batch_replaces_current() {
-        let mut messages = Messages::default();
-        messages.begin_batch();
-        messages.post(Severity::Info, "Recorded 1 note");
-        messages.post(Severity::Info, "Playing");
-        assert_eq!(messages.current().unwrap().text, "Playing");
-        messages.post(Severity::Error, "Error: bad");
-        assert_eq!(messages.current().unwrap().text, "Error: bad");
-    }
-
-    #[test]
-    fn post_in_later_batch_replaces_more_severe_current() {
-        let mut messages = Messages::default();
-        messages.begin_batch();
-        messages.post(Severity::Error, "Error: bad");
-        messages.begin_batch();
-        messages.post(Severity::Info, "Playing");
-        assert_eq!(messages.current().unwrap().text, "Playing");
+    fn a_post_replaces_the_current_message_unless_outranked_in_its_batch() {
+        for (case, first, new_batch, second, shown) in [
+            (
+                "less severe, same batch",
+                Severity::Warning,
+                false,
+                Severity::Info,
+                "first",
+            ),
+            (
+                "equally severe, same batch",
+                Severity::Info,
+                false,
+                Severity::Info,
+                "second",
+            ),
+            (
+                "more severe, same batch",
+                Severity::Info,
+                false,
+                Severity::Error,
+                "second",
+            ),
+            (
+                "less severe, later batch",
+                Severity::Error,
+                true,
+                Severity::Info,
+                "second",
+            ),
+        ] {
+            let mut messages = Messages::default();
+            messages.begin_batch();
+            messages.post(first, "first");
+            if new_batch {
+                messages.begin_batch();
+            }
+            messages.post(second, "second");
+            assert_eq!(messages.current().unwrap().text, shown, "{case}");
+        }
     }
 
     #[test]
