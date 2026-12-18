@@ -14,7 +14,7 @@ Never put the user’s email or name in network requests (headers, URLs, payload
   - For functions, that sentence should begin with a verb ("Returns the first element that...").
   - For other code, that sentence can also omit the verb ("The state of the waveform...").
 - After a blank comment line, doc comments may continue with a more detailed explanation if necessary.
-- When a short example is possible, an Example section should include that example.
+- Include an Example section only when a short example shows something the signature and the summary sentence don't, such as a non-obvious result, an edge case, or why someone would use the item rather than how to call it. An example that restates the summary in code adds nothing, so leave it out.
   - Rust examples should be executable doctests whenever possible: an untagged fenced code block with `use tuun::...` imports and an `assert!`/`assert_eq!`, which `cargo test` compiles and runs. Reserve a ```` ```text ```` or ```` ```tuun ```` fence for tuun-language snippets and for output that cannot run (e.g. examples needing audio hardware or files).
 - Doc comments should *not* describe previous versions of the code or changes that have occurred since previous versions of the code.
 - Doc comments should *not* describe implementation details of the function; these comments should go inside the function.
