@@ -4494,6 +4494,22 @@ mod tests {
         );
     }
 
+    /// A reload whose file is gone names the file and leaves the programs and
+    /// playback as they were.
+    #[test]
+    fn reload_of_a_missing_file_leaves_everything_untouched() {
+        let (mut state, path) = loaded_from_file("reload_missing", TWO_PROGRAMS);
+        fs::remove_file(&path).unwrap();
+        let cycle = dispatch(&mut state, Action::ReloadSource);
+        assert!(cycle.commands.is_empty(), "{:?}", cycle.described());
+        assert_eq!(state.programs.display_name(0), "A:1 (kick)");
+        assert!(
+            current_message(&state).contains(&*path.to_string_lossy()),
+            "{}",
+            current_message(&state)
+        );
+    }
+
     /// A load reports the warnings of programs that evaluate: in the terminal
     /// at startup, and on the status line too after a reload.
     #[test]
@@ -4764,6 +4780,29 @@ mod tests {
             )],
             "{:?}",
             cycle.described()
+        );
+    }
+
+    /// Clearing a program's text and leaving Edit mode deletes the program
+    /// from the file and returns to Select mode.
+    #[test]
+    fn leaving_edit_mode_with_cleared_text_deletes_the_program() {
+        let mut state = editing_state_of(TWO_PROGRAMS, 0);
+        dispatch(&mut state, Action::MoveCursorToStart);
+        dispatch(&mut state, Action::DeleteToEndOfLine);
+        dispatch(
+            &mut state,
+            Action::EvaluateAndLeaveEditMode {
+                mode_on_failure: Mode::Select,
+                play: None,
+            },
+        );
+        assert!(matches!(state.mode, Mode::Select));
+        assert!(state.active_program().is_empty());
+        assert!(
+            !state.programs.source().contains("kick"),
+            "{}",
+            state.programs.source()
         );
     }
 

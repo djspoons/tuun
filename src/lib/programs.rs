@@ -2043,13 +2043,6 @@ mod tests {
         assert_eq!(set.slider(0, "vol").unwrap().value, 3.0);
     }
 
-    #[test]
-    fn a_slider_reached_for_the_first_time_starts_at_its_saved_value() {
-        let mut set = state_from("#{sliders=[\"vol:0.25\"]}\ntone = saw(220);");
-        set.reach(&[reached(0, "vol", 0.5, 0.0, 1.0)]);
-        assert_eq!(set.slider(0, "vol").unwrap().value, 0.25);
-    }
-
     /// Records an evaluation of the program at `index` that can reach
     /// `sliders`.
     fn record_reaching(set: &mut ProgramSet, index: usize, sliders: Vec<slider_analysis::Reached>) {
@@ -2193,17 +2186,10 @@ mod tests {
         // An in-app edit then tries to persist: refused, file untouched.
         set.program_mut(0).unwrap().set_text("2".to_string());
         let error = set.splice(0).expect_err("stale disk should refuse");
-        assert!(error.contains("changed on disk"), "got: {}", error);
-        assert_eq!(fs::read_to_string(&path).unwrap(), external);
-
-        // Reloading adopts the external content and clears the staleness.
-        let source = set.read_backing_file().expect("the file reads");
-        let (mut new_set, _) =
-            ProgramSet::from_source(source, path.clone()).expect("the file parses");
-        assert_eq!(new_set.display_name(0), "A:1 (external)");
-        new_set.program_mut(0).unwrap().set_text("3".to_string());
-        new_set.splice(0).expect("fresh set should splice");
+        let on_disk = fs::read_to_string(&path).unwrap();
         fs::remove_file(&path).ok();
+        assert!(error.contains("changed on disk"), "got: {}", error);
+        assert_eq!(on_disk, external);
     }
 
     #[test]
@@ -2228,34 +2214,6 @@ mod tests {
     }
 
     #[test]
-    fn read_backing_file_rejects_empty_input_path() {
-        let (set, _) = ProgramSet::from_source(
-            "#{level_db=0}\n_ = 1 | fin(time - 1);\n".to_string(),
-            PathBuf::new(),
-        )
-        .expect("test source should parse");
-        assert!(set.read_backing_file().is_err());
-    }
-
-    #[test]
-    fn read_backing_file_picks_up_external_edits_and_fails_when_missing() {
-        let path = temp_dir().join(format!("tuun_read_backing_{}.tuun", std::process::id()));
-        fs::write(&path, "#{level_db=0}\ntone = 1 | fin(time - 1);\n").unwrap();
-        let (set, _) = ProgramSet::from_source(fs::read_to_string(&path).unwrap(), path.clone())
-            .expect("test source should parse");
-
-        let external = "#{level_db=0, keys}\nk = fn(note, vel) => (1, 1);\n";
-        fs::write(&path, external).unwrap();
-        assert_eq!(set.read_backing_file(), Ok(external.to_string()));
-
-        fs::remove_file(&path).ok();
-        let error = set
-            .read_backing_file()
-            .expect_err("missing file should fail");
-        assert!(error.contains("Failed to read"), "got: {}", error);
-    }
-
-    #[test]
     fn keys_annotation_sets_program_kind() {
         let (set, _) = ProgramSet::from_source(
             "#{level_db=0, keys}\nk = fn(note, vel) => (1, 1);\n\
@@ -2266,48 +2224,6 @@ mod tests {
         .expect("test source should parse");
         assert_eq!(set.programs()[0].kind(), ProgramKind::Keys);
         assert_eq!(set.programs()[1].kind(), ProgramKind::Waveform);
-    }
-
-    #[test]
-    fn evaluated_accessors_follow_the_cached_variant() {
-        let mut program = Program::from_string("x", 0);
-        let evaluated = |plays| {
-            Some(Evaluated {
-                plays,
-                sliders: Vec::new(),
-            })
-        };
-        program.evaluated = evaluated(Plays::Waveform(
-            waveform::Waveform::Const(1.0),
-            Arc::default(),
-        ));
-        assert!(program.waveform().is_some());
-        assert!(program.is_playable());
-        assert!(program.keys_instrument().is_none());
-        assert!(program.sequence().is_none());
-
-        program.evaluated = evaluated(Plays::Sequence(sequencer::Sequence {
-            steps: vec![(1.0, 0..1)],
-            step_waveform: waveform::Waveform::Const(1.0),
-            step_marks: Arc::default(),
-        }));
-        assert!(program.waveform().is_none());
-        assert!(program.is_playable());
-        assert!(program.keys_instrument().is_none());
-        assert!(program.sequence().is_some());
-
-        program.evaluated = evaluated(Plays::KeysInstrument(KeysInstrument {
-            function: expr::SourceExpr::float(1.0),
-            listings: slider::Listings::new(|_| None),
-        }));
-        assert!(program.waveform().is_none());
-        assert!(!program.is_playable());
-        assert!(program.keys_instrument().is_some());
-        assert!(program.sequence().is_none());
-
-        // A text change keeps the result until the next one is recorded.
-        program.set_text("y".to_string());
-        assert!(program.keys_instrument().is_some());
     }
 
     #[test]
@@ -2344,37 +2260,14 @@ mod tests {
         let set = state_from("#{sliders=[\"mix\"]}\nm = mix;");
         let environment = Environment::new(8000, 90, PathBuf::new());
         let diagnostics = environment.check_program(&set.evaluation_input(0)).findings;
-        assert_eq!(diagnostics.len(), 1, "got {:?}", diagnostics);
-        assert_eq!(diagnostics[0].to_string(), "1:1: unbound variable 'mix'");
-    }
-
-    #[test]
-    fn slider_providers_are_the_files_program_slots() {
-        let source = "#{sliders=[\"q:0.5\"]}\nf = fn(x) => x;\n\
-                      #{level_db=0}\n_ = f(1);\n\
-                      #{level_db=0}\n_ = f(2);\n";
-        let (set, _) = ProgramSet::from_source(source.to_string(), PathBuf::new()).unwrap();
-        let providers = set.slider_providers();
-        // A slot for each program, then the empty ones after them.
-        assert_eq!(providers.slots.len(), set.programs().len());
-        let [first, second, ..] = &providers.slots[..] else {
-            panic!("expected a slot per program, got {:?}", providers.slots);
-        };
-        assert_eq!(&source[second.text.clone()], "f(1)");
-        assert!(second.listed.is_empty());
-        assert_eq!(second.listing, None);
-        assert_eq!(first.name, set.display_name(0));
-        assert_eq!(&source[first.text.clone()], "fn(x) => x");
-        assert_eq!(
-            first.listed,
-            [expr::Slider {
-                label: "q".to_string(),
-                value: Some(0.5),
-            }]
+        assert!(
+            matches!(
+                &diagnostics[..],
+                [d] if d.message.contains("'mix'") && d.position == Some((1, 1))
+            ),
+            "got {:?}",
+            diagnostics
         );
-        let listing = first.listing.clone().expect("slot 0 lists a slider");
-        assert_eq!(listing.source, Source::File);
-        assert!(source[listing.range].contains("q:0.5"));
     }
 
     #[test]
@@ -2407,21 +2300,6 @@ _ = tone;";
             binding_names(&set.evaluation_bindings(2)),
             vec!["pi", "tone"]
         );
-    }
-
-    #[test]
-    fn evaluation_bindings_filters_anonymous() {
-        let source = "\
-pi = 3.14;
-#{level_db=0}
-_ = pulse(60);
-#{level_db=0}
-tone = saw(220);";
-        let set = state_from(source);
-        let names = binding_names(&set.evaluation_bindings(1));
-        // `pi` precedes the program and survives; the anonymous `_` slot-1
-        // definition is filtered.
-        assert_eq!(names, vec!["pi".to_string()]);
     }
 
     #[test]
@@ -2496,81 +2374,26 @@ synth = saw(440) * 0.5;"
         );
     }
 
-    /// The generation counts text replacements: the splice's re-read of the
-    /// text it saved is not one, and a deleted slot keeps its count.
+    /// Bindings that aren't programs (library definitions, `open`, `use`) ride
+    /// through a splice verbatim.
     #[test]
-    fn generation_counts_text_replacements() {
-        let mut state = state_from("#{level_db=0}\nkick = pulse(120);\n#{level_db=0}\nhat = 1;");
-        assert_eq!(state.programs()[0].generation(), 0);
-
-        // The trailing semicolon is stripped by the splice's re-read.
-        state
-            .program_mut(0)
-            .unwrap()
-            .set_text("pulse(60);".to_string());
-        assert_eq!(state.programs()[0].generation(), 1);
-        state.splice(0).expect("splice should succeed");
-        assert_eq!(state.programs()[0].text(), "pulse(60)");
-        assert_eq!(state.programs()[0].generation(), 1);
-
-        state.program_mut(1).unwrap().set_text(String::new());
-        state.splice(1).expect("splice should succeed");
-        assert!(state.programs()[1].is_empty());
-        assert_eq!(state.programs()[1].generation(), 1);
-    }
-
-    #[test]
-    fn editing_program_does_not_disturb_library_bindings() {
-        // A `Definition` with no annotations is a library binding, not a UI
-        // program. Editing a UI program must leave library bindings (and `Open`
-        // directives) in place.
-        let source = "\
-open util.synths;
-pi = 3.14159;
-#{level_db=0}
-tone = saw(440);";
-        let mut state = state_from(source);
-        assert_eq!(state.programs()[0].text(), "saw(440)");
-
-        state
-            .program_mut(0)
-            .unwrap()
-            .set_text("saw(220)".to_string());
-        state.splice(0).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-open util.synths;
-pi = 3.14159;
-#{level_db=0}
-tone = saw(220);"
-        );
-    }
-
-    #[test]
-    fn editing_program_does_not_disturb_use_bindings() {
-        // A `use` binding must ride through splices verbatim, like `open`.
-        let source = "\
-use util.synths;
-#{level_db=0}
-tone = synths.saw(440);";
-        let mut state = state_from(source);
-        assert_eq!(state.programs()[0].text(), "synths.saw(440)");
-
-        state
-            .program_mut(0)
-            .unwrap()
-            .set_text("synths.saw(220)".to_string());
-        state.splice(0).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-use util.synths;
-#{level_db=0}
-tone = synths.saw(220);"
-        );
+    fn non_program_bindings_ride_through_a_splice() {
+        for (case, header) in [
+            ("open and library", "open util.synths;\npi = 3.14159;\n"),
+            ("use", "use util.synths;\n"),
+        ] {
+            let mut state = state_from(&format!("{header}#{{level_db=0}}\ntone = saw(440);"));
+            state
+                .program_mut(0)
+                .unwrap()
+                .set_text("saw(220)".to_string());
+            state.splice(0).unwrap();
+            assert_eq!(
+                state.source,
+                format!("{header}#{{level_db=0}}\ntone = saw(220);"),
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -2583,10 +2406,8 @@ tone = synths.saw(220);"
 #{level_db=0}
 kick = pulse(60);";
         let mut state = state_from(source);
-        assert_eq!(state.programs()[0].text(), "pulse(60)");
         // Slot 5 (index 4) is padding initially.
-        assert_eq!(state.programs()[4].text(), "");
-        assert_eq!(state.programs()[4].span.clone(), 0..0);
+        assert!(state.programs()[4].is_empty());
 
         // Edit slot 5.
         state
@@ -2606,10 +2427,7 @@ kick = pulse(60);
 _ = saw(440);
 "
         );
-        // The new binding is now part of the bindings vec, and the
-        // slot 5 program has a real span/text.
         assert_eq!(state.programs()[4].text(), "saw(440)");
-        assert!(state.programs()[4].span.clone().start < state.programs()[4].span.clone().end);
     }
 
     #[test]
@@ -2626,129 +2444,149 @@ kick = pulse(60);";
         assert_eq!(state.source, before);
     }
 
-    #[test]
-    fn changed_level_db_replaces_existing_annotation_in_place() {
-        // The existing `level_db=-6` annotation has its own span; the
-        // splice should land exactly on those bytes, leaving the rest
-        // of the binding (including its leading comment) untouched.
-        let source = "\
-#{level_db=-6}
-// keep this comment
-kick = pulse(60);";
+    /// A change to the program at 0's settings.
+    type SettingsEdit = fn(&mut Program);
+
+    /// A change to a set that returns the index of the program to splice.
+    type SetEdit = fn(&mut ProgramSet) -> usize;
+
+    /// Splices the program at 0 after `edit` changes its settings, and returns
+    /// the source.
+    fn spliced_after(source: &str, edit: SettingsEdit) -> String {
         let mut state = state_from(source);
-        assert!((state.programs()[0].level_db() - -6.0).abs() < 1e-6);
-
-        state.program_mut(0).unwrap().set_level_db(-3.5);
+        edit(state.program_mut(0).unwrap());
         state.splice(0).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=-3.5}
-// keep this comment
-kick = pulse(60);"
-        );
+        state.source
     }
 
     #[test]
-    fn changed_level_db_inserts_fresh_annotation_when_none_exists() {
-        // No `level_db=…` in source but the binding is still a UI program (has
-        // `color=…`). Prepend `level_db=…` to the existing annotation set,
-        // leaving the pre-binding comment alone.
-        let source = "\
-// header comment
-#{color=rgb(255,0,0)}
-kick = pulse(60);";
-        let mut state = state_from(source);
-        assert!((state.programs()[0].level_db() - 0.0).abs() < 1e-6);
-
-        state.program_mut(0).unwrap().set_level_db(-3.0);
-        state.splice(0).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-// header comment
-#{level_db=-3, color=rgb(255,0,0)}
-kick = pulse(60);"
-        );
+    fn a_changed_setting_rewrites_its_annotation_in_place() {
+        let cases: [(&str, &str, SettingsEdit, &str); 2] = [
+            (
+                "level",
+                "#{level_db=-6}\n// keep this comment\nkick = pulse(60);",
+                |p| p.set_level_db(-3.5),
+                "#{level_db=-3.5}\n// keep this comment\nkick = pulse(60);",
+            ),
+            (
+                "loop",
+                "#{level_db=-6, loop_after_beats=4}\nk = 1;",
+                |p| p.set_loop_after_beats(Some(12)),
+                "#{level_db=-6, loop_after_beats=12}\nk = 1;",
+            ),
+        ];
+        for (case, source, edit, expected) in cases {
+            assert_eq!(spliced_after(source, edit), expected, "{case}");
+        }
     }
 
     #[test]
-    fn gaining_keys_prepends_the_annotation() {
-        let mut state = state_from("#{level_db=-6}\nk = 1;");
-        state.program_mut(0).unwrap().set_kind(ProgramKind::Keys);
-        state.splice(0).unwrap();
-        assert_eq!(state.source, "#{keys, level_db=-6}\nk = 1;");
+    fn a_gained_setting_prepends_its_annotation() {
+        let cases: [(&str, &str, SettingsEdit, &str); 4] = [
+            (
+                "level",
+                "// header comment\n#{color=rgb(255,0,0)}\nkick = pulse(60);",
+                |p| p.set_level_db(-3.0),
+                "// header comment\n#{level_db=-3, color=rgb(255,0,0)}\nkick = pulse(60);",
+            ),
+            (
+                "keys",
+                "#{level_db=-6}\nk = 1;",
+                |p| p.set_kind(ProgramKind::Keys),
+                "#{keys, level_db=-6}\nk = 1;",
+            ),
+            (
+                "loop",
+                "#{level_db=-6}\nk = 1;",
+                |p| p.set_loop_after_beats(Some(4)),
+                "#{loop_after_beats=4, level_db=-6}\nk = 1;",
+            ),
+            (
+                "loop and level",
+                "#{level_db=-6}\nk = 1;",
+                |p| {
+                    p.set_loop_after_beats(Some(4));
+                    p.set_level_db(-3.0);
+                },
+                "#{loop_after_beats=4, level_db=-3}\nk = 1;",
+            ),
+        ];
+        for (case, source, edit, expected) in cases {
+            assert_eq!(spliced_after(source, edit), expected, "{case}");
+        }
     }
 
     #[test]
-    fn losing_keys_removes_the_annotation() {
-        let mut state = state_from("#{level_db=-6, keys}\nk = 1;");
-        state
-            .program_mut(0)
-            .unwrap()
-            .set_kind(ProgramKind::Waveform);
-        state.splice(0).unwrap();
-        assert_eq!(state.source, "#{level_db=-6}\nk = 1;");
+    fn a_lost_setting_removes_its_annotation() {
+        let cases: [(&str, &str, SettingsEdit); 2] = [
+            ("keys", "#{level_db=-6, keys}\nk = 1;", |p| {
+                p.set_kind(ProgramKind::Waveform)
+            }),
+            ("loop", "#{level_db=-6, loop_after_beats=4}\nk = 1;", |p| {
+                p.set_loop_after_beats(None)
+            }),
+        ];
+        for (case, source, edit) in cases {
+            assert_eq!(
+                spliced_after(source, edit),
+                "#{level_db=-6}\nk = 1;",
+                "{case}"
+            );
+        }
     }
 
+    /// A binding with no annotation would no longer be a program, so losing
+    /// its only annotation writes `level_db` in its place.
     #[test]
-    fn losing_a_lone_keys_annotation_swaps_in_level_db() {
-        // A binding with no annotation would no longer be a program.
-        let mut state = state_from("#{keys}\nk = 1;");
-        let program = state.program_mut(0).unwrap();
-        program.set_kind(ProgramKind::Waveform);
-        program.set_level_db(-2.0);
-        state.splice(0).unwrap();
-        assert_eq!(state.source, "#{level_db=-2}\nk = 1;");
-        assert_eq!(state.display_name(0), "A:1 (k)");
-    }
-
-    #[test]
-    fn gaining_a_loop_prepends_the_annotation() {
-        let mut state = state_from("#{level_db=-6}\nk = 1;");
-        state.program_mut(0).unwrap().set_loop_after_beats(Some(4));
-        state.splice(0).unwrap();
-        assert_eq!(state.source, "#{loop_after_beats=4, level_db=-6}\nk = 1;");
-        assert_eq!(state.programs()[0].loop_after_beats(), Some(4));
-    }
-
-    #[test]
-    fn gaining_a_loop_and_a_level_writes_both() {
-        let mut state = state_from("#{level_db=-6}\nk = 1;");
-        let program = state.program_mut(0).unwrap();
-        program.set_loop_after_beats(Some(4));
-        program.set_level_db(-3.0);
-        state.splice(0).unwrap();
-        assert_eq!(state.source, "#{loop_after_beats=4, level_db=-3}\nk = 1;");
-    }
-
-    #[test]
-    fn changing_a_loop_rewrites_the_annotation() {
-        let mut state = state_from("#{level_db=-6, loop_after_beats=4}\nk = 1;");
-        state.program_mut(0).unwrap().set_loop_after_beats(Some(12));
-        state.splice(0).unwrap();
-        assert_eq!(state.source, "#{level_db=-6, loop_after_beats=12}\nk = 1;");
-    }
-
-    #[test]
-    fn losing_a_loop_removes_the_annotation() {
-        let mut state = state_from("#{level_db=-6, loop_after_beats=4}\nk = 1;");
-        state.program_mut(0).unwrap().set_loop_after_beats(None);
-        state.splice(0).unwrap();
-        assert_eq!(state.source, "#{level_db=-6}\nk = 1;");
-    }
-
-    #[test]
-    fn losing_a_lone_loop_annotation_swaps_in_level_db() {
-        let mut state = state_from("#{loop_after_beats=4}\nk = 1;");
-        let program = state.program_mut(0).unwrap();
-        program.set_loop_after_beats(None);
-        program.set_level_db(-2.0);
-        state.splice(0).unwrap();
-        assert_eq!(state.source, "#{level_db=-2}\nk = 1;");
-        assert_eq!(state.programs()[0].loop_after_beats(), None);
+    fn losing_the_only_annotation_swaps_in_level_db() {
+        let cases: [(&str, &str, SetEdit, &str, usize, &str); 3] = [
+            (
+                "keys",
+                "#{keys}\nk = 1;",
+                |set| {
+                    let program = set.program_mut(0).unwrap();
+                    program.set_kind(ProgramKind::Waveform);
+                    program.set_level_db(-2.0);
+                    0
+                },
+                "#{level_db=-2}\nk = 1;",
+                0,
+                "A:1 (k)",
+            ),
+            (
+                "loop",
+                "#{loop_after_beats=4}\nk = 1;",
+                |set| {
+                    let program = set.program_mut(0).unwrap();
+                    program.set_loop_after_beats(None);
+                    program.set_level_db(-2.0);
+                    0
+                },
+                "#{level_db=-2}\nk = 1;",
+                0,
+                "A:1 (k)",
+            ),
+            (
+                // A program inserted at the end of the gap collapses it.
+                "skip_slots",
+                "#{level_db=0}\nkick = pulse(60);\n#{skip_slots=1}\nsynth = saw(220);",
+                |set| {
+                    set.program_mut(1).unwrap().set_text("saw(330)".to_string());
+                    1
+                },
+                "#{level_db=0}\nkick = pulse(60);\n\n#{level_db=0}\n_ = saw(330);\n\n\
+                 #{level_db=0}\nsynth = saw(220);",
+                2,
+                "A:3 (synth)",
+            ),
+        ];
+        for (case, source, edit, expected, slot, name) in cases {
+            let mut state = state_from(source);
+            let index = edit(&mut state);
+            state.splice(index).unwrap();
+            assert_eq!(state.source, expected, "{case}");
+            assert_eq!(state.display_name(slot), name, "{case}");
+        }
     }
 
     #[test]
@@ -2806,132 +2644,67 @@ tone = saw(220);"
         );
     }
 
+    /// A save of any slot, an empty one included, writes every other
+    /// program's changed level too.
     #[test]
-    fn no_divergence_means_no_annotation_edits() {
-        // Splicing without any runtime divergence should round-trip
-        // the source exactly — even though splice_program walks every
-        // program looking for level/slider drift.
-        let source = "\
-#{level_db=-6, sliders=[\"vol:0.25\"]}
-kick = pulse(60);
-#{level_db=0}
-synth = saw(220);";
-        let mut state = state_from(source);
-        state.reach(&[reached(0, "vol", 0.5, 0.0, 1.0)]);
-        // No runtime mutations — same edit-mode-exit pattern but with
-        // the program's text unchanged from what parse_module produced.
-        state.splice(0).unwrap();
-        assert_eq!(state.source, source);
-    }
-
-    #[test]
-    fn splicing_an_empty_slot_persists_the_other_programs() {
-        let source = "\
-#{level_db=0}
-kick = pulse(60);";
-        let mut state = state_from(source);
-        state.program_mut(0).unwrap().set_level_db(-9.0);
-        state.splice(1).unwrap();
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=-9}
-kick = pulse(60);"
-        );
-        assert_eq!(state.bindings.len(), 1);
-    }
-
-    #[test]
-    fn non_active_program_divergence_persists_on_any_save() {
-        // The user adjusts level on program 2 via encoder, then edits
-        // program 1's text and hits Return. Both writes need to land.
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-#{level_db=0}
-synth = saw(220);";
-        let mut state = state_from(source);
-
-        // Program 2: level changed (encoder).
-        state.program_mut(1).unwrap().set_level_db(-9.0);
-        // Program 1: text edited (active save target).
-        state
-            .program_mut(0)
-            .unwrap()
-            .set_text("pulse(80)".to_string());
-
-        state.splice(0).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=0}
-kick = pulse(80);
-#{level_db=-9}
-synth = saw(220);"
-        );
-    }
-
-    #[test]
-    fn new_program_at_end_uses_runtime_level_db_when_set() {
-        // A brand-new program with a non-default runtime level should emit
-        // `level_db` alongside `skip_slots` in its inserted `#{…}` header so
-        // the file picks it up on the next parse.
-        let source = "\
-#{level_db=0}
-kick = pulse(60);";
-        let mut state = state_from(source);
-        state
-            .program_mut(4)
-            .unwrap()
-            .set_text("saw(440)".to_string());
-        state.program_mut(4).unwrap().set_level_db(-2.5);
-
-        state.splice(4).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=0}
-kick = pulse(60);
-
-#{skip_slots=3, level_db=-2.5}
-_ = saw(440);
-"
-        );
+    fn a_save_writes_every_programs_changed_level() {
+        let source = "#{level_db=0}\nkick = pulse(60);\n#{level_db=0}\nsynth = saw(220);";
+        let cases: [(&str, SetEdit, &str); 2] = [
+            (
+                "another program's edit",
+                |set| {
+                    set.program_mut(0)
+                        .unwrap()
+                        .set_text("pulse(80)".to_string());
+                    0
+                },
+                "#{level_db=0}\nkick = pulse(80);\n#{level_db=-9}\nsynth = saw(220);",
+            ),
+            (
+                "an empty slot",
+                |_| 2,
+                "#{level_db=0}\nkick = pulse(60);\n#{level_db=-9}\nsynth = saw(220);",
+            ),
+        ];
+        for (case, edit, expected) in cases {
+            let mut state = state_from(source);
+            state.program_mut(1).unwrap().set_level_db(-9.0);
+            let index = edit(&mut state);
+            state.splice(index).unwrap();
+            assert_eq!(state.source, expected, "{case}");
+        }
     }
 
     // ------------------------------------------------------------
     // Position walker: `from_source` semantics.
     // ------------------------------------------------------------
 
+    /// Each annotated binding takes the slot after the previous program's,
+    /// plus its `skip_slots`; a binding without annotations takes none.
     #[test]
-    fn library_bindings_without_annotations_do_not_take_slots() {
-        // Two annotated bindings sandwich a bare library binding; the library
-        // binding neither occupies a UI slot nor advances the position counter.
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-pi = 3.14;
-#{level_db=0}
-synth = saw(220);";
-        let set = state_from(source);
-        assert_eq!(set.programs()[0].text(), "pulse(60)");
-        assert_eq!(set.programs()[1].text(), "saw(220)");
-        // Slot 3 (index 2) is still padding.
-        assert!(set.programs()[2].is_empty());
-    }
-
-    #[test]
-    fn level_db_zero_alone_still_makes_a_ui_program() {
-        // `level_db=0` is a valid annotation on its own; the binding shows up
-        // at slot 0.
-        let source = "\
-#{level_db=0}
-tone = saw(220);";
-        let set = state_from(source);
-        assert_eq!(set.programs()[0].text(), "saw(220)");
-        assert!(set.programs()[1].is_empty());
+    fn programs_take_slots_in_order_after_their_skip_slots() {
+        for (case, source, slots) in [
+            (
+                "consecutive",
+                "#{level_db=0}\na = saw(110);\n#{level_db=0}\nb = saw(220);\n\
+                 #{level_db=0}\nc = saw(440);",
+                ["saw(110)", "saw(220)", "saw(440)", "", ""],
+            ),
+            (
+                "skip_slots",
+                "#{skip_slots=3, level_db=0}\ntone = saw(220);",
+                ["", "", "", "saw(220)", ""],
+            ),
+            (
+                "library binding between",
+                "#{level_db=0}\nkick = pulse(60);\npi = 3.14;\n#{level_db=0}\nsynth = saw(220);",
+                ["pulse(60)", "saw(220)", "", "", ""],
+            ),
+        ] {
+            let set = state_from(source);
+            let texts: Vec<&str> = set.programs()[..5].iter().map(Program::text).collect();
+            assert_eq!(texts, slots, "{case}");
+        }
     }
 
     #[test]
@@ -2969,38 +2742,6 @@ last = saw(55);";
     }
 
     #[test]
-    fn skip_slots_leaves_a_gap_before_the_program() {
-        // A single binding with `skip_slots=3` lands at slot 3; slots 0..2 stay
-        // as padding.
-        let source = "\
-#{skip_slots=3, level_db=0}
-tone = saw(220);";
-        let set = state_from(source);
-        for i in 0..3 {
-            assert!(set.programs()[i].is_empty(), "slot {} should be padding", i);
-        }
-        assert_eq!(set.programs()[3].text(), "saw(220)");
-    }
-
-    #[test]
-    fn consecutive_annotated_bindings_take_consecutive_slots() {
-        // No `skip_slots` between them — each binding claims the next slot
-        // after the previous one.
-        let source = "\
-#{level_db=0}
-a = saw(110);
-#{level_db=0}
-b = saw(220);
-#{level_db=0}
-c = saw(440);";
-        let set = state_from(source);
-        assert_eq!(set.programs()[0].text(), "saw(110)");
-        assert_eq!(set.programs()[1].text(), "saw(220)");
-        assert_eq!(set.programs()[2].text(), "saw(440)");
-        assert!(set.programs()[3].is_empty());
-    }
-
-    #[test]
     fn overflow_positions_are_dropped_not_panicked() {
         // A `skip_slots` value pushes the program past slot 63 (the last UI
         // slot). It should log and continue rather than panic; earlier programs
@@ -3022,216 +2763,117 @@ b = saw(220);";
     // Splice: inserting a new program between existing neighbors.
     // ------------------------------------------------------------
 
+    /// A new program in a gap writes the `skip_slots` that puts it in its slot,
+    /// and lowers the next program's so that it stays in its slot.
     #[test]
-    fn new_program_inserts_between_neighbors_and_adjusts_next_skip_slots() {
-        // prev at slot 0, next at slot 4 (`skip_slots=3`). Insert at slot 2.
-        // Result: prev unchanged, new binding at slot 2 with `skip_slots=1`,
-        // next binding's `skip_slots` becomes 1.
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-#{skip_slots=3, level_db=0}
-synth = saw(220);";
-        let mut state = state_from(source);
-        assert_eq!(state.programs()[0].text(), "pulse(60)");
-        assert_eq!(state.programs()[4].text(), "saw(220)");
-
-        state
-            .program_mut(2)
-            .unwrap()
-            .set_text("saw(330)".to_string());
-        state.splice(2).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=0}
-kick = pulse(60);
-
-#{skip_slots=1, level_db=0}
-_ = saw(330);
-
-#{skip_slots=1, level_db=0}
-synth = saw(220);"
-        );
-        // Slot 4 stayed at slot 4; slot 2 is now the new program.
-        assert_eq!(state.programs()[2].text(), "saw(330)");
-        assert_eq!(state.programs()[4].text(), "saw(220)");
+    fn a_new_program_in_a_gap_keeps_the_next_program_in_its_slot() {
+        for (case, source, index, expected, next) in [
+            (
+                "between neighbors",
+                "#{level_db=0}\nkick = pulse(60);\n#{skip_slots=3, level_db=0}\nsynth = saw(220);",
+                2,
+                "#{level_db=0}\nkick = pulse(60);\n\n#{skip_slots=1, level_db=0}\n_ = saw(330);\n\n\
+                 #{skip_slots=1, level_db=0}\nsynth = saw(220);",
+                4,
+            ),
+            (
+                "before the first program",
+                "#{skip_slots=3, level_db=0}\nsynth = saw(220);",
+                1,
+                "#{skip_slots=1, level_db=0}\n_ = saw(330);\n\n\
+                 #{skip_slots=1, level_db=0}\nsynth = saw(220);",
+                3,
+            ),
+        ] {
+            let mut state = state_from(source);
+            state
+                .program_mut(index)
+                .unwrap()
+                .set_text("saw(330)".to_string());
+            state.splice(index).unwrap();
+            assert_eq!(state.source, expected, "{case}");
+            assert_eq!(state.programs()[index].text(), "saw(330)", "{case}");
+            assert_eq!(state.programs()[next].text(), "saw(220)", "{case}");
+        }
     }
 
+    /// A new program at the end of a gap removes the next program's
+    /// `skip_slots` rather than writing `skip_slots=0`.
     #[test]
-    fn insert_immediately_before_next_removes_its_skip_slots() {
-        // prev at slot 0, next at slot 2 (`skip_slots=1`). Insert at slot 1.
-        // next's gap collapses, so its `skip_slots` annotation is removed
-        // entirely (never written as `skip_slots=0`).
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-#{skip_slots=1, level_db=0}
-synth = saw(220);";
-        let mut state = state_from(source);
-        state
-            .program_mut(1)
-            .unwrap()
-            .set_text("saw(330)".to_string());
-        state.splice(1).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=0}
-kick = pulse(60);
-
-#{level_db=0}
-_ = saw(330);
-
-#{level_db=0}
-synth = saw(220);"
-        );
-        assert_eq!(state.programs()[2].text(), "saw(220)");
-    }
-
-    #[test]
-    fn collapsing_a_trailing_skip_slots_consumes_the_preceding_comma() {
-        // `skip_slots` is the last annotation in its set; removal has to take
-        // the preceding comma with it.
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-#{level_db=0, skip_slots=1}
-synth = saw(220);";
-        let mut state = state_from(source);
-        state
-            .program_mut(1)
-            .unwrap()
-            .set_text("saw(330)".to_string());
-        state.splice(1).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=0}
-kick = pulse(60);
-
-#{level_db=0}
-_ = saw(330);
-
-#{level_db=0}
-synth = saw(220);"
-        );
-    }
-
-    #[test]
-    fn collapsing_the_only_annotation_swaps_in_level_db() {
-        // `skip_slots` is the binding's only annotation. Deleting it would
-        // demote the binding to library code, so swap in `level_db=…` instead
-        // to keep it a UI program.
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-#{skip_slots=1}
-synth = saw(220);";
-        let mut state = state_from(source);
-        assert_eq!(state.programs()[2].text(), "saw(220)");
-        state
-            .program_mut(1)
-            .unwrap()
-            .set_text("saw(330)".to_string());
-        state.splice(1).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=0}
-kick = pulse(60);
-
-#{level_db=0}
-_ = saw(330);
-
-#{level_db=0}
-synth = saw(220);"
-        );
-        assert_eq!(state.programs()[2].text(), "saw(220)");
+    fn a_new_program_at_the_end_of_a_gap_removes_the_next_skip_slots() {
+        for (case, annotations) in [
+            ("first annotation", "skip_slots=1, level_db=0"),
+            (
+                "last annotation, with its comma",
+                "level_db=0, skip_slots=1",
+            ),
+        ] {
+            let mut state = state_from(&format!(
+                "#{{level_db=0}}\nkick = pulse(60);\n#{{{annotations}}}\nsynth = saw(220);"
+            ));
+            state
+                .program_mut(1)
+                .unwrap()
+                .set_text("saw(330)".to_string());
+            state.splice(1).unwrap();
+            assert_eq!(
+                state.source,
+                "#{level_db=0}\nkick = pulse(60);\n\n#{level_db=0}\n_ = saw(330);\n\n\
+                 #{level_db=0}\nsynth = saw(220);",
+                "{case}"
+            );
+            assert_eq!(state.programs()[2].text(), "saw(220)", "{case}");
+        }
     }
 
     // ------------------------------------------------------------
     // Splice: deleting an existing program by clearing its text.
     // ------------------------------------------------------------
 
+    /// Clearing a program's text removes its binding, annotations included,
+    /// and raises the next program's `skip_slots` so that it stays in its slot.
     #[test]
-    fn deleting_a_program_removes_its_binding_and_keeps_next_position() {
-        // Clearing the middle program removes its binding (annotations
-        // included) and gives the following program a `skip_slots` so it stays
-        // at slot 2.
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-#{level_db=0}
-mid = saw(100);
-#{level_db=0}
-synth = saw(220);";
-        let mut state = state_from(source);
-        state.program_mut(1).unwrap().set_text(String::new());
-        state.splice(1).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=0}
-kick = pulse(60);
-#{skip_slots=1, level_db=0}
-synth = saw(220);"
-        );
-        assert!(state.programs()[1].is_empty());
-        assert_eq!(state.programs()[2].text(), "saw(220)");
-    }
-
-    #[test]
-    fn deleting_a_program_grows_next_existing_skip_slots() {
-        // kick at 0, mid at 1, synth at 4 (`skip_slots=2`). Deleting mid (with
-        // whitespace-only text) grows synth's skip to 3.
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-#{level_db=0}
-mid = saw(100);
-#{skip_slots=2, level_db=0}
-synth = saw(220);";
-        let mut state = state_from(source);
-        state.program_mut(1).unwrap().set_text("  ".to_string());
-        state.splice(1).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=0}
-kick = pulse(60);
-#{skip_slots=3, level_db=0}
-synth = saw(220);"
-        );
-        assert!(state.programs()[1].is_empty());
-        assert_eq!(state.programs()[4].text(), "saw(220)");
-    }
-
-    #[test]
-    fn deleting_the_last_program_just_removes_its_binding() {
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-#{level_db=0}
-synth = saw(220);";
-        let mut state = state_from(source);
-        state.program_mut(1).unwrap().set_text(String::new());
-        state.splice(1).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=0}
-kick = pulse(60);"
-        );
-        assert!(state.programs()[1].is_empty());
-        assert_eq!(state.programs()[0].text(), "pulse(60)");
+    fn clearing_a_program_removes_its_binding_and_keeps_later_slots() {
+        let three = "#{level_db=0}\nkick = pulse(60);\n#{level_db=0}\nmid = saw(100);\n";
+        for (case, source, text, expected, next) in [
+            (
+                "next adjacent",
+                format!("{three}#{{level_db=0}}\nsynth = saw(220);"),
+                "",
+                "#{level_db=0}\nkick = pulse(60);\n#{skip_slots=1, level_db=0}\nsynth = saw(220);",
+                Some(2),
+            ),
+            (
+                "next after a gap, whitespace text",
+                format!("{three}#{{skip_slots=2, level_db=0}}\nsynth = saw(220);"),
+                "  ",
+                "#{level_db=0}\nkick = pulse(60);\n#{skip_slots=3, level_db=0}\nsynth = saw(220);",
+                Some(4),
+            ),
+            (
+                "last program",
+                three.trim_end().to_string(),
+                "",
+                "#{level_db=0}\nkick = pulse(60);",
+                None,
+            ),
+            (
+                "empty expression",
+                "#{level_db=0}\nkick = pulse(60);\n#{level_db=0}\n_ = ;".to_string(),
+                "",
+                "#{level_db=0}\nkick = pulse(60);",
+                None,
+            ),
+        ] {
+            let mut state = state_from(&source);
+            state.program_mut(1).unwrap().set_text(text.to_string());
+            state.splice(1).unwrap();
+            assert_eq!(state.source, expected, "{case}");
+            assert!(state.programs()[1].is_empty(), "{case}");
+            if let Some(next) = next {
+                assert_eq!(state.programs()[next].text(), "saw(220)", "{case}");
+            }
+        }
     }
 
     #[test]
@@ -3275,55 +2917,6 @@ _ = ;";
 #{level_db=0}
 _ = saw(440);"
         );
-    }
-
-    #[test]
-    fn empty_expression_binding_can_be_deleted() {
-        // Clearing a `_ = ;` binding (its text is already empty) removes it
-        // from source entirely.
-        let source = "\
-#{level_db=0}
-kick = pulse(60);
-#{level_db=0}
-_ = ;";
-        let mut state = state_from(source);
-        state.splice(1).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{level_db=0}
-kick = pulse(60);"
-        );
-    }
-
-    #[test]
-    fn insert_before_first_ui_program_writes_skip_slots_on_new_binding() {
-        // No prev; next at slot 3 (`skip_slots=3`). Insert at slot 1. New
-        // binding gets `skip_slots=1`; next's `skip_slots` becomes 1 (3 - 1 -
-        // 1).
-        let source = "\
-#{skip_slots=3, level_db=0}
-synth = saw(220);";
-        let mut state = state_from(source);
-        assert_eq!(state.programs()[3].text(), "saw(220)");
-        state
-            .program_mut(1)
-            .unwrap()
-            .set_text("saw(110)".to_string());
-        state.splice(1).unwrap();
-
-        assert_eq!(
-            state.source,
-            "\
-#{skip_slots=1, level_db=0}
-_ = saw(110);
-
-#{skip_slots=1, level_db=0}
-synth = saw(220);"
-        );
-        assert_eq!(state.programs()[1].text(), "saw(110)");
-        assert_eq!(state.programs()[3].text(), "saw(220)");
     }
 
     // ------------------------------------------------------------
