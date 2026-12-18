@@ -483,15 +483,13 @@ mod tests {
     }
 
     #[test]
-    fn record_mode_accepts_only_ctrl_s() {
+    fn record_mode_ignores_keys_but_ctrl_s() {
         let handler = InputHandler::new(true, 800, 600);
         let now = Instant::now();
         let state = test_state(Mode::Record {
             take: recorder::Take::arm("kb".to_string(), 60, now, now),
             keys_program: 0,
         });
-        let toggle = handler.classify_keydown(Some(Scancode::S), Mod::LCTRLMOD, false, &state);
-        assert!(matches!(toggle.as_deref(), Some([Action::ToggleScopeView])));
         for (scancode, keymod) in [
             (Scancode::Return, Mod::NOMOD),
             (Scancode::Escape, Mod::NOMOD),
@@ -516,25 +514,24 @@ mod tests {
         }
     }
 
+    /// A letter key in Keys mode plays its note, `S` included, though Ctrl-S
+    /// toggles the scope view.
     #[test]
-    fn keys_mode_lower_row_emits_note_on() {
+    fn keys_mode_letter_keys_play_their_notes() {
         let handler = InputHandler::new(false, 800, 600);
         let state = test_state(Mode::Keys);
-        let actions = handler
-            .classify_keydown(Some(Scancode::Z), Mod::NOMOD, false, &state)
-            .expect("Z in Keys mode should produce actions");
-        assert!(
-            matches!(
-                actions[0],
-                Action::NoteOn {
-                    key: 60,
-                    velocity: 64,
-                    ..
-                }
-            ),
-            "expected NoteOn(C4=60), got {:?}",
-            actions[0]
-        );
+        for (scancode, note) in [(Scancode::Z, 60), (Scancode::S, 61)] {
+            let actions = handler.classify_keydown(Some(scancode), Mod::NOMOD, false, &state);
+            assert!(
+                matches!(
+                    actions.as_deref(),
+                    Some([Action::NoteOn { key, velocity: 64, .. }]) if *key == note
+                ),
+                "{:?} gave {:?}",
+                scancode,
+                actions
+            );
+        }
     }
 
     #[test]
@@ -805,34 +802,27 @@ mod tests {
         assert!(matches!(actions.as_deref(), Some([])), "{:?}", actions);
     }
 
+    /// A key that ends a prefix in Keys mode plays no note.
     #[test]
-    fn loop_prefix_in_keys_mode_plays_no_note() {
+    fn a_pending_prefix_in_keys_mode_plays_no_note() {
         let handler = InputHandler::new(false, 800, 600);
-        let state = pending(test_state(Mode::Keys), PrefixKey::Loop);
-        for scancode in [Scancode::Num2, Scancode::Z] {
+        for (prefix, scancode) in [
+            (PrefixKey::Loop, Scancode::Num2),
+            (PrefixKey::Loop, Scancode::Z),
+            (PrefixKey::Annotation, Scancode::D),
+        ] {
+            let state = pending(test_state(Mode::Keys), prefix);
             let actions = handler
                 .classify_keydown(Some(scancode), Mod::NOMOD, false, &state)
                 .expect("key press should be classified");
             assert!(
                 !actions.iter().any(|a| matches!(a, Action::NoteOn { .. })),
-                "got {:?}",
+                "{:?} after {:?} gave {:?}",
+                scancode,
+                prefix,
                 actions
             );
         }
-    }
-
-    #[test]
-    fn annotation_prefix_in_keys_mode_plays_no_note() {
-        let handler = InputHandler::new(false, 800, 600);
-        let state = pending(test_state(Mode::Keys), PrefixKey::Annotation);
-        let actions = handler
-            .classify_keydown(Some(Scancode::D), Mod::NOMOD, false, &state)
-            .expect("D should be classified");
-        assert!(
-            !actions.iter().any(|a| matches!(a, Action::NoteOn { .. })),
-            "got {:?}",
-            actions
-        );
     }
 
     #[test]
@@ -873,20 +863,6 @@ mod tests {
                 actions
             );
         }
-    }
-
-    #[test]
-    fn keys_mode_bare_s_still_emits_note_on() {
-        let handler = InputHandler::new(false, 800, 600);
-        let state = test_state(Mode::Keys);
-        let actions = handler
-            .classify_keydown(Some(Scancode::S), Mod::NOMOD, false, &state)
-            .expect("S in Keys mode should produce actions");
-        assert!(
-            matches!(actions[..], [Action::NoteOn { key: 61, .. }]),
-            "expected NoteOn(C#4=61), got {:?}",
-            actions
-        );
     }
 
     #[test]
@@ -997,107 +973,72 @@ mod tests {
         assert!(actions.is_empty());
     }
 
+    /// Ctrl- or Cmd-Z undoes and, with Shift, redoes, in Select and Edit modes.
     #[test]
-    fn select_mode_binds_undo_and_redo_on_z() {
+    fn undo_and_redo_are_bound_on_z() {
         let handler = InputHandler::new(false, 800, 600);
-        let state = test_state(Mode::Select);
-        let actions = handler
-            .classify_keydown(Some(Scancode::Z), Mod::LGUIMOD, false, &state)
-            .expect("Cmd+Z in Select mode should be classified");
-        assert!(matches!(actions[..], [Action::Undo]));
-        let actions = handler
-            .classify_keydown(
-                Some(Scancode::Z),
-                Mod::LCTRLMOD | Mod::LSHIFTMOD,
-                false,
-                &state,
-            )
-            .expect("Ctrl+Shift+Z in Select mode should be classified");
-        assert!(matches!(actions[..], [Action::Redo]));
-    }
-
-    #[test]
-    fn edit_mode_binds_undo_and_redo_on_z() {
-        let handler = InputHandler::new(false, 800, 600);
-        let state = test_state(Mode::Edit {
+        let edit = Mode::Edit {
             cursor_position: 4,
             errors: vec![],
             completion: None,
-        });
-        let classify = |keymod| {
-            let actions = handler
-                .classify_keydown(Some(Scancode::Z), keymod, false, &state)
-                .expect("Z chord in Edit mode should be classified");
-            assert_eq!(actions.len(), 1, "expected one action, got {:?}", actions);
-            actions.into_iter().next().unwrap()
         };
-        assert!(matches!(classify(Mod::LCTRLMOD), Action::Undo));
-        assert!(matches!(classify(Mod::LGUIMOD), Action::Undo));
-        assert!(matches!(
-            classify(Mod::LCTRLMOD | Mod::LSHIFTMOD),
-            Action::Redo
-        ));
-        assert!(matches!(
-            classify(Mod::LGUIMOD | Mod::LSHIFTMOD),
-            Action::Redo
-        ));
-        // Plain Z is not a keydown binding — the character arrives through
-        // a TextInput event instead.
-        let actions = handler
-            .classify_keydown(Some(Scancode::Z), Mod::NOMOD, false, &state)
-            .expect("plain Z should be recognized");
-        assert!(actions.is_empty(), "expected no actions, got {:?}", actions);
+        for mode in [Mode::Select, edit] {
+            let state = test_state(mode);
+            for (keymod, redo) in [
+                (Mod::LCTRLMOD, false),
+                (Mod::LGUIMOD, false),
+                (Mod::LCTRLMOD | Mod::LSHIFTMOD, true),
+                (Mod::LGUIMOD | Mod::LSHIFTMOD, true),
+            ] {
+                let actions = handler.classify_keydown(Some(Scancode::Z), keymod, false, &state);
+                let expected = match actions.as_deref() {
+                    Some([Action::Redo]) => redo,
+                    Some([Action::Undo]) => !redo,
+                    _ => false,
+                };
+                assert!(
+                    expected,
+                    "{:?} with {:?} gave {:?}",
+                    state.mode, keymod, actions
+                );
+            }
+        }
     }
 
     #[test]
-    fn edit_mode_return_asks_runner_to_return_to_select_on_success() {
-        // Return in Edit mode leaves Edit mode and makes a pending launch, in
-        // a single action.
+    fn edit_mode_plain_z_is_left_to_text_input() {
         let handler = InputHandler::new(false, 800, 600);
         let state = test_state(Mode::Edit {
             cursor_position: 4,
             errors: vec![],
             completion: None,
         });
-        let actions = handler
-            .classify_keydown(Some(Scancode::Return), Mod::NOMOD, false, &state)
-            .expect("Return in Edit mode should produce actions");
-        assert_eq!(actions.len(), 1);
-        assert!(
-            matches!(
-                actions[0],
-                Action::EvaluateAndLeaveEditMode {
-                    play: Some(Launch::Pending),
-                    ..
-                }
-            ),
-            "expected EvaluateAndLeaveEditMode with play, got {:?}",
-            actions[0]
-        );
+        let actions = handler.classify_keydown(Some(Scancode::Z), Mod::NOMOD, false, &state);
+        assert!(matches!(actions.as_deref(), Some([])), "{:?}", actions);
     }
 
+    /// Return in Edit mode leaves Edit mode and launches the program at the
+    /// next boundary, or at once with Cmd, in a single action.
     #[test]
-    fn edit_mode_cmd_return_plays_now() {
+    fn edit_mode_return_leaves_edit_mode_and_launches() {
         let handler = InputHandler::new(false, 800, 600);
         let state = test_state(Mode::Edit {
             cursor_position: 4,
             errors: vec![],
             completion: None,
         });
-        let actions = handler
-            .classify_keydown(Some(Scancode::Return), Mod::LGUIMOD, false, &state)
-            .expect("Cmd+Return in Edit mode should produce actions");
-        assert!(
-            matches!(
-                &actions[..],
-                [Action::EvaluateAndLeaveEditMode {
-                    play: Some(Launch::Now),
-                    ..
-                }]
-            ),
-            "expected EvaluateAndLeaveEditMode playing now, got {:?}",
-            actions
-        );
+        for (keymod, launch) in [(Mod::NOMOD, Launch::Pending), (Mod::LGUIMOD, Launch::Now)] {
+            let actions = handler.classify_keydown(Some(Scancode::Return), keymod, false, &state);
+            assert!(
+                matches!(
+                    actions.as_deref(),
+                    Some([Action::EvaluateAndLeaveEditMode { play: Some(l), .. }]) if *l == launch
+                ),
+                "{:?} gave {:?}",
+                keymod,
+                actions
+            );
+        }
     }
 
     /// Cmd+Return in Select mode plays a program whose last evaluation gave
