@@ -273,6 +273,7 @@ impl EffectRunner {
             set,
             warning,
             failed,
+            warned,
         } = match loaded {
             Ok(loaded) => loaded,
             Err(message) => {
@@ -316,6 +317,20 @@ impl EffectRunner {
                 name
             })
             .collect();
+        // Each program's warnings go to the terminal the same way. At startup
+        // they go no further, so that the status line isn't filled with
+        // warnings about programs the user hasn't touched.
+        let warned: Vec<String> = warned
+            .into_iter()
+            .map(|(i, warnings)| {
+                let name = state.programs.display_name(i);
+                state.messages.post(
+                    Severity::Warning,
+                    format!("{}: {}", name, diagnostics::error_message(&warnings)),
+                );
+                name
+            })
+            .collect();
         if startup {
             // The parse warning would sit in the status line with nothing
             // saying which program it came from; each error resurfaces when
@@ -332,6 +347,10 @@ impl EffectRunner {
             let mut severity = Severity::Info;
             if !warning.is_empty() {
                 message = format!("{} — {}", message, warning);
+                severity = Severity::Warning;
+            }
+            if !warned.is_empty() {
+                message = format!("{} — warnings in: {}", message, warned.join(", "));
                 severity = Severity::Warning;
             }
             if !failed.is_empty() {

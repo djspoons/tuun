@@ -4510,6 +4510,40 @@ mod tests {
         );
     }
 
+    /// A load reports the warnings of programs that evaluate: in the terminal
+    /// at startup, and on the status line too after a reload.
+    #[test]
+    fn a_load_reports_the_warnings_of_programs_that_evaluate() {
+        // The saved value is outside the slider's range, so it starts clamped.
+        let source = "#{level_db=0, sliders=[\"gain:5\"]}\n\
+                      tone = slider(\"gain\", 0.5) | fin(time - 1);\n";
+        let (mut state, path) = loaded_from_file("load_warnings", source);
+        assert_eq!(current_message(&state), "");
+        let echoed: Vec<String> = state
+            .messages
+            .take_unechoed()
+            .into_iter()
+            .map(|message| message.text)
+            .collect();
+        assert!(
+            echoed
+                .iter()
+                .any(|text| text.starts_with("A:1 (tone)") && text.contains("\"gain\"")),
+            "{:?}",
+            echoed
+        );
+
+        dispatch(&mut state, Action::ReloadSource);
+        fs::remove_file(&path).ok();
+        let current = state.messages.current().expect("a reload posts a message");
+        assert_eq!(current.severity, Severity::Warning);
+        assert!(
+            current.text.starts_with("Reloaded") && current.text.contains("A:1 (tone)"),
+            "{}",
+            current.text
+        );
+    }
+
     #[test]
     fn reload_is_ignored_while_editing() {
         let (mut state, path) = loaded_from_file("reload_editing", SEQUENCER_SOURCE);
