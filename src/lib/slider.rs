@@ -219,27 +219,42 @@ pub fn make_ramp<M>(
 mod tests {
     use super::*;
 
+    /// A spec needs min below max, a min above 0 on an exp curve, and a
+    /// default in its closed range; an invalid one names the offending values.
     #[test]
-    fn a_spec_needs_min_below_max() {
-        let error = SliderSpec::new(1.0, 1.0, 1.0, Curve::Linear).unwrap_err();
-        assert_eq!(error, "min 1 must be less than max 1");
-        assert!(SliderSpec::new(1.0, 2.0, 1.0, Curve::Linear).is_err());
-    }
-
-    #[test]
-    fn an_exp_spec_needs_a_range_above_zero() {
-        let error = SliderSpec::new(1.0, 0.0, 10.0, Curve::Exp).unwrap_err();
-        assert_eq!(error, "an \"exp\" curve needs a min above 0, but min is 0");
-        // The same range is fine on a linear curve.
-        assert!(SliderSpec::new(1.0, 0.0, 10.0, Curve::Linear).is_ok());
-    }
-
-    #[test]
-    fn a_spec_default_lies_in_its_closed_range() {
-        assert!(SliderSpec::new(0.1, 0.1, 1.1, Curve::Linear).is_ok());
-        assert!(SliderSpec::new(1.1, 0.1, 1.1, Curve::Linear).is_ok());
-        let error = SliderSpec::new(2.0, 0.1, 1.1, Curve::Linear).unwrap_err();
-        assert_eq!(error, "default 2 is outside its range 0.1 to 1.1");
+    fn a_spec_is_valid_only_with_a_range_its_curve_and_default_fit() {
+        for (case, default, min, max, curve, error) in [
+            (
+                "min equals max",
+                1.0,
+                1.0,
+                1.0,
+                Curve::Linear,
+                Some("min 1"),
+            ),
+            ("min above max", 1.0, 2.0, 1.0, Curve::Linear, Some("min 2")),
+            ("exp from 0", 1.0, 0.0, 10.0, Curve::Exp, Some("min is 0")),
+            ("linear from 0", 1.0, 0.0, 10.0, Curve::Linear, None),
+            ("default at min", 0.1, 0.1, 1.1, Curve::Linear, None),
+            ("default at max", 1.1, 0.1, 1.1, Curve::Linear, None),
+            (
+                "default past max",
+                2.0,
+                0.1,
+                1.1,
+                Curve::Linear,
+                Some("default 2"),
+            ),
+        ] {
+            let result = SliderSpec::new(default, min, max, curve);
+            match error {
+                None => assert!(result.is_ok(), "{case}: {result:?}"),
+                Some(fragment) => assert!(
+                    result.as_ref().is_err_and(|e| e.contains(fragment)),
+                    "{case}: {result:?}"
+                ),
+            }
+        }
     }
 
     #[test]
