@@ -261,7 +261,7 @@ We can then use to to generate a flute instrument by applying an amplitude envel
 
 #### Filters
 
-Above, the example of a flute synthesized using a sawtooth oscillator "cheats" by decomposing that sawtooth into its components. This example uses a true sawtooth oscillator, which is copied here from Tuun's standard library. Note how there is only a single use of the `Phase` waveform combinator. (You can hear the full sawtooth again by turning the low-pass filter cutoff all the way up and high-pass filter cutoff all the way down.)
+Above, the example of a flute synthesized using a sawtooth oscillator "cheats" by decomposing that sawtooth into its components. This example uses a true sawtooth oscillator from Tuun's standard library. (You can hear the full sawtooth again by turning the low-pass filter cutoff all the way up and high-pass filter cutoff all the way down.)
 
 <div class="container">
   <tuun-synth
@@ -271,7 +271,6 @@ Above, the example of a flute synthesized using a sawtooth oscillator "cheats" b
     use='["filters.rbj"]'>
     <script type="text/tuun">
       let
-        sawtooth = fn(freq_hz) => 1 - 2 * phase(freq_hz, 0),
         flute = fn(dur, freq_hz) => let
           attack_dur = 0.27,
           release_dur = 0.17,

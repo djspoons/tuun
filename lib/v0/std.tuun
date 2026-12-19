@@ -51,24 +51,34 @@ naive_pulse = fn(width, freq_hz) =>
   in
     alt(s - width, 1, -1);
 
-// The polyBLEP correction for a rising edge from -1 to 1 at phase `t` = 0,
-// where `t` is in [0, 1) and `dt` is the phase increment per sample.
+// Returns the polyBLEP correction for a rising edge from -1 to 1 that occurs
+// when phase `t` crosses 0. Phase `t` is in [0, 1) and `dt` is the phase
+// increment per sample. The result is a waveform that is zero everywhere
+// except the point just before the one where `t` resets and the one after that;
+// at those two points, it returns the difference between a naive scaled step
+// function and a band-limited one.
 blep = fn(t, dt) =>
   // `t` and `dt` are each shared, since both are used several times.
   share(t, fn(t) =>
   share(dt, fn(dt) =>
   let
+    // `t` is phase and `dt` phase/sample so `u` and `v` are in units of
+    // samples.
     // The step is smoothed by integrating a triangle two samples wide, so the
     // correction is a quadratic in the (fractional) number of samples from the
     // edge.
-    u = t / dt,       // samples since the beginning of a cycle
-    v = (t - 1) / dt, // samples counting back from the end of the cycle
-    // -(1 - u)^2 is the correction the first sample of a cycle and (1 + v)^2 is
-    // the correction for the last sample. Each factor is positive only in its own
-    // sample, so `max` zeroes the rest.
+    // `u` is how many (fractional) samples have passed since the edge;
+    u = t / dt,
+    // `v` is how many (fractional) samples remain before the next edge,
+    // counting *up* to zero.
+    v = (t - 1) / dt,
+    // Computes the square of `x` without computing `x` twice.
     sq = fn(x) => share(x, fn(x) => x * x),
-  in sq(max(1 + v, 0))      // last sample
-     - sq(max(1 - u, 0)))); // first sample
+  in
+    // Each factor is positive for only the one sample it corrects, so
+    // `max` zeroes the rest.
+    sq(max(1 + v, 0))       // the sample before the edge
+     - sq(max(1 - u, 0))));   // the sample after the edge
 
 // The polyBLAMP correction for a slope change of +8 per cycle at phase `t` = 0,
 // where `t` is in [0, 1) and `dt` is the phase increment per sample.
