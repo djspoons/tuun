@@ -2,6 +2,12 @@
   "permissions": {
     "allow": [
       "Bash(./build-wasm.sh)"
+    ],
+    "deny": [
+      "Bash(git push origin main*)",
+      "Bash(gh pr merge*)",
+      "Bash(gh issue edit*)",
+      "Bash(gh workflow run*)"
     ]
   },
   "hooks": {
