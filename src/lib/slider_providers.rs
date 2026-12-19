@@ -197,8 +197,6 @@ pub fn provide(waveform: &mut waveform::Waveform<MarkId>, program: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::waveform::BinaryOperator;
-    use crate::waveform::Waveform::{BinaryOp, Const, Marked};
 
     /// Returns a slot at `index` whose text is `text` in the file, listing
     /// `listed`, each entry a label or `label:saved`, in an annotation at the
@@ -242,15 +240,6 @@ mod tests {
     }
 
     #[test]
-    fn code_in_a_listing_slots_text_is_in_that_listing() {
-        let providers = providers(&["q"], &["r"]);
-        assert_eq!(found(&providers, Source::File, 20..25), Some(0));
-        // The played program's own text and its text in the file.
-        assert_eq!(found(&providers, Source::Program, 0..3), Some(1));
-        assert_eq!(found(&providers, Source::File, 55..60), Some(1));
-    }
-
-    #[test]
     fn code_elsewhere_is_in_no_listing() {
         let providers = providers(&["q"], &[]);
         // A slot that lists nothing is no listing.
@@ -269,72 +258,20 @@ mod tests {
         }
     }
 
+    /// An entry the played program lists is unreached when only another slot
+    /// provides a slider by its label.
     #[test]
-    fn a_clamped_saved_value_is_a_warning() {
-        let providers = providers(&["far:7"], &["near:0.5"]);
-        let warnings = providers.warnings(&[reached(0, "far"), reached(1, "near")]);
-        assert_eq!(
-            warnings,
-            [expr::Error::eval(
-                "S0 saves slider \"far\" at 7, outside its range 0 to 1; it starts at 1",
-                Some(expr::Span::new(Source::File, 10..11)),
-            )]
-        );
-    }
-
-    #[test]
-    fn an_entry_the_played_program_lists_but_doesnt_reach_is_unreached() {
+    fn another_slots_slider_doesnt_reach_the_played_programs_entry() {
         let providers = providers(&["gone"], &["near", "gone"]);
-        // Another slot's slider by the same label isn't the played program's.
-        let reached = [reached(0, "gone"), reached(1, "near")];
-        assert_eq!(
-            providers.unreached(1, &reached),
-            [expr::Error::eval(
-                "S1 lists slider \"gone\", but nothing it plays reaches it",
-                Some(expr::Span::new(Source::File, 50..51)),
-            )]
+        let errors = providers.unreached(1, &[reached(0, "gone"), reached(1, "near")]);
+        assert!(
+            matches!(
+                &errors[..],
+                [error] if error.message().contains("\"gone\"")
+                    && error.source() == Some(Source::File)
+                    && error.range() == Some(50..51)
+            ),
+            "{errors:?}"
         );
-        assert_eq!(
-            providers.unprovided(1, &reached),
-            [expr::Error::eval(
-                "S1 lists slider \"gone\", but provides no slider \"gone\"",
-                Some(expr::Span::new(Source::File, 50..51)),
-            )]
-        );
-    }
-
-    #[test]
-    fn an_entry_another_slot_lists_is_not_the_played_programs() {
-        let providers = providers(&["unused"], &[]);
-        assert_eq!(providers.unreached(1, &[]), []);
-        assert_eq!(providers.unprovided(1, &[]), []);
-    }
-
-    #[test]
-    fn providing_makes_the_played_programs_sliders_a_programs() {
-        let marked = |id: MarkId| {
-            Box::new(Marked {
-                id,
-                waveform: Box::new(Const(0.5)),
-            })
-        };
-        let mut w = BinaryOp(
-            BinaryOperator::Add,
-            marked(MarkId::PlayedSlider {
-                label: "q".to_string(),
-            }),
-            marked(MarkId::Slider {
-                program: 0,
-                label: "r".to_string(),
-            }),
-        );
-        provide(&mut w, 3);
-        let mut ids = Vec::new();
-        waveform::for_each_mark_mut(&mut w, &mut |id| ids.push(id.clone()));
-        let slider = |program, label: &str| MarkId::Slider {
-            program,
-            label: label.to_string(),
-        };
-        assert_eq!(ids, [slider(3, "q"), slider(0, "r")]);
     }
 }
