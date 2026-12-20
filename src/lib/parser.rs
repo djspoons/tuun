@@ -999,9 +999,7 @@ fn parse_module_unstamped<M>(input: &str) -> Result<ParsedModule<M>, Vec<Error>>
 /// Parses a `sliders` annotation entry: a quoted label, optionally followed by
 /// `:` and the slider's saved value, as in `"cutoff"` or `"cutoff:1200"`.
 ///
-/// Returns `None` for an entry whose error has been reported, such as one in
-/// the old `label:initial:min:max` or `label:position:fn(x) => …` form, whose
-/// error says what to write instead.
+/// Returns `None` for an entry whose error has been reported.
 fn parse_slider(input: Input) -> IResult<Option<Slider>> {
     let (rest, content) =
         delimited(char('"'), take_while(|c: char| c != '"'), char('"')).parse(input)?;
@@ -1039,16 +1037,9 @@ fn parse_slider(input: Input) -> IResult<Option<Slider>> {
                 label, value
             )),
         },
-        // TODO remove this case once we've converted the old annotations
-        [value, min, max] if [value, min, max].into_iter().all(|f| number(f).is_some()) => {
-            fail(format!(
-                "old slider entry \"{text}\": the range now goes in the code; write \"{label}:{value}\" \
-                 here and call slider(\"{label}\", {value}, {min}, {max}) where the code uses it"
-            ))
-        }
         _ => fail(format!(
-            "old slider entry \"{text}\": the mapping now goes in the code; write \"{label}\" here \
-             and call slider(\"{label}\", default, min, max, \"exp\") where the code uses it"
+            "expected a slider entry \"label\" or \"label:value\", got {:?}",
+            text
         )),
     }
 }
@@ -1912,50 +1903,20 @@ y = 2;";
             ["sliders=[\"volume:0.75\",\"cutoff\",\"gain:-6\"]"]
         );
         assert_eq!(annotations("#{sliders=[]}\nx = 1;"), ["sliders=[]"]);
+        // An entry with an error is dropped and the others are kept.
         for (case, entry, fragment) in [
             ("a value that isn't a number", "gain:loud", "\"loud\""),
             ("no label", ":1", "slider label"),
-        ] {
-            let source = format!("#{{sliders=[\"{entry}\"]}}\nx = 1;");
-            let (_, errors) = parse_module_unstamped::<u32>(&source).unwrap();
-            assert_eq!(errors.len(), 1, "{case}: {errors:?}");
-            assert!(errors[0].message().contains(fragment), "{case}: {errors:?}");
-            let start = source.find(entry).unwrap();
-            assert_eq!(
-                errors[0].range(),
-                Some(start..start + entry.len()),
-                "{case}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_old_slider_entry_is_an_error_saying_what_to_write_and_the_rest_are_kept() {
-        let cases = [
             (
-                "range",
+                "more than a value",
                 "cutoff:800:100:11000",
-                [
-                    "write \"cutoff:800\" here",
-                    "slider(\"cutoff\", 800, 100, 11000)",
-                ],
+                "\"cutoff:800:100:11000\"",
             ),
-            (
-                "mapping",
-                "freq:0.5:fn(x) => 100 * pow(100, x)",
-                [
-                    "write \"freq\" here",
-                    "slider(\"freq\", default, min, max, \"exp\")",
-                ],
-            ),
-        ];
-        for (case, entry, fragments) in cases {
+        ] {
             let source = format!("#{{sliders=[\"{entry}\", \"mix\"]}}\nx = 1;");
             let (bindings, errors) = parse_module_unstamped::<u32>(&source).unwrap();
             assert_eq!(errors.len(), 1, "{case}: {errors:?}");
-            for fragment in fragments {
-                assert!(errors[0].message().contains(fragment), "{case}: {errors:?}");
-            }
+            assert!(errors[0].message().contains(fragment), "{case}: {errors:?}");
             let start = source.find(entry).unwrap();
             assert_eq!(
                 errors[0].range(),

@@ -47,7 +47,7 @@ cargo run --bin tuun -- test.tuun
 Or for a slightly more complex example:
 
 ```
-echo 'open std;\n#{level_db=0,sliders=["X:0.5:0:1","Y:0.5:0:1"]}\n_ = pulse(X, Y * 440) * 0.5;' > test.tuun
+echo 'open std;\n#{level_db=0}\n_ = pulse(slider("X", 0.5), slider("Y", 0.5) * 440) * 0.5;' > test.tuun
 cargo run --bin tuun -- test.tuun
 ```
 In this case, try holding the option key, and moving your mouse around.
