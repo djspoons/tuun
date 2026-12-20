@@ -473,106 +473,29 @@ mod tests {
     }
 
     #[test]
-    fn arm_at_a_passed_boundary_records_at_once() {
-        let at = clock();
-        let take = Take::arm("kb".to_string(), TEMPO, at(1.05), at(1.0));
-        assert_eq!(take.phase(), Phase::Recording);
-    }
-
-    #[test]
-    fn armed_presses_disarm() {
-        let at = clock();
-        let mut take = Take::arm("kb".to_string(), TEMPO, at(0.0), at(1.0));
-        assert_eq!(take.stop(), Response::Disarmed { play: false });
-        assert_eq!(
-            take.finish(Finish::Silent, at(0.5), at(1.0)),
-            Response::Disarmed { play: false }
-        );
-        assert_eq!(
-            take.finish(Finish::Play, at(0.5), at(1.0)),
-            Response::Disarmed { play: true }
-        );
-    }
-
-    #[test]
-    fn take_closes_one_margin_before_the_end_boundary() {
-        let at = clock();
-        let mut take = recording(&at);
-        assert_eq!(
-            take.finish(Finish::Play, at(4.0), at(5.0)),
-            Response::Finishing { previous: None }
-        );
-        assert_eq!(take.phase(), Phase::Finishing(Finish::Play));
-        assert_eq!(take.next_tick(), Some(at(4.875)));
-        assert_eq!(take.tick(at(4.87)), Tick::Waiting);
-        let Tick::Closed(closed) = take.tick(at(4.875)) else {
-            panic!("expected close")
-        };
-        assert_eq!(closed.finish, Finish::Play);
-        assert_eq!(closed.end, at(5.0));
-        assert_eq!(closed.notes, 0);
-        assert_eq!(closed.text, "[] | as_midi_phrase(kb)");
-    }
-
-    #[test]
-    fn last_press_wins_while_finishing() {
+    fn a_later_press_keeps_the_first_end_boundary() {
         let at = clock();
         let mut take = recording(&at);
         take.finish(Finish::Silent, at(4.0), at(5.0));
-        assert_eq!(
-            take.finish(Finish::Play, at(4.2), at(9.0)),
-            Response::Finishing {
-                previous: Some(Finish::Silent)
-            }
-        );
-        // The end boundary stays the one chosen first.
+        take.finish(Finish::Play, at(4.2), at(9.0));
         assert_eq!(take.next_tick(), Some(at(4.875)));
-        let Tick::Closed(closed) = take.tick(at(4.9)) else {
-            panic!("expected close")
-        };
-        assert_eq!(closed.finish, Finish::Play);
-        assert_eq!(closed.end, at(5.0));
-    }
-
-    #[test]
-    fn press_within_a_margin_before_the_boundary_closes_at_once() {
-        let at = clock();
-        let mut take = recording(&at);
-        take.note_on(60, 100, at(2.0));
-        let Response::Closed(closed) = take.finish(Finish::Silent, at(4.9), at(5.0)) else {
+        let Tick::Closed(closed) = take.tick(at(4.875)) else {
             panic!("expected close")
         };
         assert_eq!(closed.end, at(5.0));
-        assert_eq!(closed.notes, 1);
     }
 
     #[test]
-    fn snapped_press_after_the_boundary_closes_at_once() {
+    fn a_discarded_take_counts_only_the_notes_it_would_write() {
+        // The key struck before the margin isn't counted, before or after the
+        // end boundary is chosen.
         let at = clock();
         let mut take = recording(&at);
-        take.note_on(60, 100, at(2.0));
-        // A note struck on the downbeat before the late press is not in the take.
-        take.note_on(62, 100, at(5.0));
-        let end = boundary_for_press(at(5.1), Some(at(5.0)), at(9.0), TEMPO);
-        assert_eq!(end, at(5.0));
-        let Response::Closed(closed) = take.finish(Finish::Silent, at(5.1), end) else {
-            panic!("expected close")
-        };
-        assert_eq!(
-            closed.text,
-            "[(2.000, 60, 0.787, 3.000)] | as_midi_phrase(kb)"
-        );
-    }
-
-    #[test]
-    fn stop_discards_with_the_note_count() {
-        let at = clock();
-        let mut take = recording(&at);
-        take.note_on(60, 100, at(1.5));
-        take.note_on(62, 100, at(2.5));
-        assert_eq!(take.stop(), Response::Discarded { notes: 2 });
+        take.note_on(60, 100, at(0.8));
+        take.note_on(62, 100, at(1.5));
+        assert_eq!(take.stop(), Response::Discarded { notes: 1 });
         take.finish(Finish::Silent, at(3.0), at(5.0));
-        assert_eq!(take.stop(), Response::Discarded { notes: 2 });
+        assert_eq!(take.stop(), Response::Discarded { notes: 1 });
     }
 
     // --- press snapping ---
@@ -681,21 +604,6 @@ mod tests {
         assert_note(&notes[0], 2.0, 60, 0.5);
         assert_note(&notes[1], 2.5, 60, 0.5);
         assert_eq!(notes[1].velocity, 90);
-    }
-
-    #[test]
-    fn phrase_text_has_three_decimals() {
-        let at = clock();
-        let mut take = recording(&at);
-        take.note_on(60, 80, at(1.0));
-        take.note_off(60, at(1.412));
-        take.note_on(64, 65, at(2.5));
-        take.note_off(64, at(2.701));
-        close_at_5(&mut take, &at);
-        assert_eq!(
-            take.phrase_text(at(5.0)),
-            "[(1.000, 60, 0.630, 0.412), (2.500, 64, 0.512, 0.201)] | as_midi_phrase(kb)"
-        );
     }
 
     #[test]

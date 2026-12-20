@@ -5291,17 +5291,22 @@ mod tests {
         dispatch_at(&mut state, t0, 4.0, Action::TakeTick);
         dispatch_at(&mut state, t0, 4.5, note_on(t0, 4.5));
         dispatch_at(&mut state, t0, 5.0, note_off(t0, 5.0));
+        dispatch_at(&mut state, t0, 5.5, note_on(t0, 5.5));
+        dispatch_at(&mut state, t0, 5.75, note_off(t0, 5.75));
         let cycle = dispatch_at(&mut state, t0, 6.0, record());
         assert!(cycle.is_quiet(), "{:?}", cycle.shown());
         assert_eq!(take_phase(&state), Phase::Finishing(Finish::Silent));
+        // The take closes one margin before the end boundary at 8 s.
+        assert!(!state.take_tick_due(t0 + Duration::from_secs_f64(7.85)));
+        assert!(state.take_tick_due(t0 + Duration::from_secs_f64(7.875)));
 
-        let cycle = dispatch_at(&mut state, t0, 7.9, Action::TakeTick);
+        let cycle = dispatch_at(&mut state, t0, 7.875, Action::TakeTick);
         assert!(matches!(state.mode, Mode::Select));
-        let phrase = "[(1.500, 60, 1.000, 0.500)] | as_midi_phrase(kb)";
+        let phrase = "[(1.500, 60, 1.000, 0.500), (2.500, 60, 1.000, 0.250)] | as_midi_phrase(kb)";
         assert_eq!(state.active_program().text(), phrase);
         assert!(state.programs.source().contains(phrase));
         assert!(
-            cycle.showed("Recorded 1 note into A:2"),
+            cycle.showed("Recorded 2 notes into A:2"),
             "{:?}",
             cycle.shown()
         );
