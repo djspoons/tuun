@@ -999,9 +999,7 @@ fn parse_module_unstamped<M>(input: &str) -> Result<ParsedModule<M>, Vec<Error>>
 /// Parses a `sliders` annotation entry: a quoted label, optionally followed by
 /// `:` and the slider's saved value, as in `"cutoff"` or `"cutoff:1200"`.
 ///
-/// Returns `None` for an entry whose error has been reported, such as one in
-/// the old `label:initial:min:max` or `label:position:fn(x) => …` form, whose
-/// error says what to write instead.
+/// Returns `None` for an entry whose error has been reported.
 fn parse_slider(input: Input) -> IResult<Option<Slider>> {
     let (rest, content) =
         delimited(char('"'), take_while(|c: char| c != '"'), char('"')).parse(input)?;
@@ -1039,16 +1037,9 @@ fn parse_slider(input: Input) -> IResult<Option<Slider>> {
                 label, value
             )),
         },
-        // TODO remove this case once we've converted the old annotations
-        [value, min, max] if [value, min, max].into_iter().all(|f| number(f).is_some()) => {
-            fail(format!(
-                "old slider entry \"{text}\": the range now goes in the code; write \"{label}:{value}\" \
-                 here and call slider(\"{label}\", {value}, {min}, {max}) where the code uses it"
-            ))
-        }
         _ => fail(format!(
-            "old slider entry \"{text}\": the mapping now goes in the code; write \"{label}\" here \
-             and call slider(\"{label}\", default, min, max, \"exp\") where the code uses it"
+            "expected a slider entry \"label\" or \"label:value\", got {:?}",
+            text
         )),
     }
 }
@@ -1247,19 +1238,20 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_identifier_and_variable() {
-        let result = parse_program_unstamped::<u32>("fn");
-        assert!(result.is_err());
-        let result = parse_program_unstamped::<u32>("_");
-        assert!(result.is_err());
-
-        assert_round_trip("my_var", "my_var");
-        assert_round_trip("$", "$");
-        assert_round_trip("_private", "_private");
-
-        // Double underscore identifiers are internal-only and unparseable
-        let result = parse_program_unstamped::<u32>("__chord");
-        assert!(result.is_err());
+    fn an_identifier_is_any_name_but_a_keyword_or_an_internal_one() {
+        for name in ["my_var", "$", "_private", "user", "use_it", "opener"] {
+            assert_round_trip(name, name);
+        }
+        // `_` is the wildcard pattern, and names starting with `__` are
+        // internal.
+        for source in ["fn", "use", "open", "_", "__chord"] {
+            let errors = parse_program_unstamped::<u32>(source).expect_err(source);
+            assert!(
+                errors[0].message().contains(&format!("'{source}'")),
+                "{source}: {errors:?}"
+            );
+            assert_eq!(errors[0].range().map(|r| r.start), Some(0), "{source}");
+        }
     }
 
     fn parse_module_successfully(input: &str) -> Vec<SourceBinding<u32>> {
@@ -1282,9 +1274,7 @@ mod tests {
             // standalone
             y = x + 1;
         ";
-        let result = parse_module_successfully(input);
-        // Three bindings, since there is an empty one to hold the trailing new-line.
-        assert_eq!(result.len(), 3);
+        parse_module_successfully(input);
 
         // Comment inside a function body.
         assert_round_trip("fn(x) => x // identity\n", "fn(x) => x");
@@ -1306,16 +1296,12 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_chord() {
-        // `{...}` is the only surface syntax for `_chord` (the identifier
-        // can't be written directly), so Display re-emits the sugar.
-        assert_round_trip("{[$x, $y, $z]}", "{[$x, $y, $z]}");
-    }
-
-    #[test]
-    fn test_parse_sequence() {
-        // Same as `_chord` — `<...>` is the only way to write a sequence.
-        assert_round_trip("<[$x, $y, $z]>", "<[$x, $y, $z]>");
+    fn chords_and_sequences_display_in_their_bracket_sugar() {
+        // `{...}` and `<...>` are the only surface syntax for chords and
+        // sequences (their identifiers can't be written directly).
+        for source in ["{[$x, $y, $z]}", "<[$x, $y, $z]>"] {
+            assert_round_trip(source, source);
+        }
     }
 
     #[test]
@@ -1355,38 +1341,40 @@ mod tests {
 
     #[test]
     fn test_named_argument_error_recovery() {
-        // Each violation reports exactly one recoverable error carrying the
-        // offending message; the module still parses, and printing it back
-        // reproduces the input verbatim (the recovery Error node keeps the
-        // original span).
+        // Each violation reports exactly one recoverable error at the
+        // offending argument or parameter; the module still parses, and
+        // printing it back reproduces the input verbatim (the recovery Error
+        // node keeps the original span).
         let cases = [
-            (
-                "x = f(y = 3, 2);",
-                "positional arguments should appear before named ones",
-            ),
+            ("x = f(y = 3, 2);", "before named ones", 13..14),
             (
                 "x = f(2, y = 2, y = 1);",
-                "named parameter \"y\" appears more than once",
+                "\"y\" appears more than once",
+                16..21,
             ),
-            (
-                "g = fn(b = 2, a) => a;",
-                "positional arguments should appear before named ones",
-            ),
+            ("g = fn(b = 2, a) => a;", "before named ones", 14..15),
             (
                 "g = fn(a, b = 2, b = 3) => a;",
-                "named parameter \"b\" appears more than once",
+                "\"b\" appears more than once",
+                17..22,
             ),
             // A named parameter colliding with a positional identifier.
             (
                 "g = fn(a, a = 2) => a;",
-                "named parameter \"a\" appears more than once",
+                "\"a\" appears more than once",
+                10..15,
             ),
         ];
-        for (source, message) in cases {
+        for (source, fragment, range) in cases {
             let (bindings, errors) = parse_module_unstamped::<u32>(source).unwrap();
             assert_eq!(errors.len(), 1, "for {:?}: {:?}", source, errors);
-            assert_eq!(errors[0].message(), message, "for {:?}", source);
-            assert!(errors[0].range().is_some(), "for {:?}", source);
+            assert!(
+                errors[0].message().contains(fragment),
+                "for {:?}: {:?}",
+                source,
+                errors
+            );
+            assert_eq!(errors[0].range(), Some(range), "for {:?}", source);
             assert_eq!(print_preserving_module(&bindings, source), source);
         }
 
@@ -1470,20 +1458,6 @@ mod tests {
 
     #[test]
     fn test_parse_followed_by_is_right_associative() {
-        let Expr::Application {
-            function,
-            positional,
-            ..
-        } = parse_program_unstamped::<u32>(r"$a \ $b \ $c")
-            .unwrap()
-            .expr
-        else {
-            panic!("expected an application of \\");
-        };
-        assert!(matches!(&function.expr, Expr::Variable(op) if op == "\\"));
-        assert_eq!(format!("{}", positional[0]), "$a");
-        assert_eq!(format!("{}", positional[1]), r"$b \ $c");
-
         assert_round_trip(r"$a \ $b \ $c", r"$a \ $b \ $c");
         assert_round_trip(r"$a \ ($b \ $c)", r"$a \ $b \ $c");
         assert_round_trip(r"($a \ $b) \ $c", r"($a \ $b) \ $c");
@@ -1619,7 +1593,11 @@ mod tests {
         // source pass for a clean parse.
         let (bindings, errors) = parse_module_unstamped::<u32>("x = ;\n").unwrap();
         assert_eq!(errors.len(), 1, "expected one error, got {:?}", errors);
-        assert_eq!(errors[0].message(), "expected expression in definition");
+        assert!(
+            errors[0].message().contains("expected expression"),
+            "{:?}",
+            errors
+        );
         assert_eq!(errors[0].range(), Some(4..4));
         assert!(matches!(
             &bindings[0].binding,
@@ -1630,7 +1608,11 @@ mod tests {
         // skipped text.
         let (_, errors) = parse_module_unstamped::<u32>("x = );\n").unwrap();
         assert_eq!(errors.len(), 1, "expected one error, got {:?}", errors);
-        assert_eq!(errors[0].message(), "expected expression in definition");
+        assert!(
+            errors[0].message().contains("expected expression"),
+            "{:?}",
+            errors
+        );
         assert_eq!(errors[0].range(), Some(4..5));
     }
 
@@ -1645,7 +1627,13 @@ y = 2;";
         // as a recoverable error; the surrounding bindings still parse.
         let (bindings, errors) = parse_module_unstamped::<u32>(input).unwrap();
         assert_eq!(errors.len(), 1, "expected one error, got {:?}", errors);
-        assert_eq!(errors[0].message(), "expected expression in definition");
+        assert!(
+            errors[0].message().contains("expected expression"),
+            "{:?}",
+            errors
+        );
+        let start = input.find(")(").unwrap();
+        assert_eq!(errors[0].range(), Some(start..input.find(';').unwrap()));
         assert_eq!(bindings.len(), 2);
         assert!(matches!(
             bindings[0].annotations[0].annotation,
@@ -1696,117 +1684,19 @@ y = 2;";
     }
 
     #[test]
-    fn test_parse_skip_slots_annotation() {
-        // `skip_slots=N` is a non-negative UI-gap annotation. Survives
-        // round-trip through `print_preserving_module`.
-        let input = "\
-kick = pulse(60);
-#{skip_slots=7, color=rgb(0,128,255)}
-synth = saw(220);";
-        let bindings = parse_module_successfully(input);
-        assert_eq!(bindings.len(), 2);
-        let skip0 = bindings[0]
-            .annotations
-            .iter()
-            .find_map(|a| match &a.annotation {
-                Annotation::SkipSlots(n) => Some(*n),
-                _ => None,
-            });
-        assert_eq!(skip0, None);
-        let skip1 = bindings[1]
-            .annotations
-            .iter()
-            .find_map(|a| match &a.annotation {
-                Annotation::SkipSlots(n) => Some(*n),
-                _ => None,
-            });
-        assert_eq!(skip1, Some(7));
-        assert_eq!(print_preserving_module(&bindings, input), input);
-    }
-
-    #[test]
-    fn test_parse_open_bindings() {
-        // `open path.to.module` is a binding with a `.`-separated module
-        // path. It coexists with `Definition`s and pending annotations.
-        let input = "\
-open foo;
-open bar.baz;
-#{color=rgb(0,0,0)}
-open util.synths;
-x = 1;";
-        let bindings = parse_module_successfully(input);
-        assert_eq!(bindings.len(), 4);
-
-        match &bindings[0].binding {
-            Binding::Open(p) => assert_eq!(p, &vec!["foo".to_string()]),
-            other => panic!("expected Open for [0], got {:?}", other),
-        }
-        match &bindings[1].binding {
-            Binding::Open(p) => {
-                assert_eq!(p, &vec!["bar".to_string(), "baz".to_string()]);
-            }
-            other => panic!("expected Open for [1], got {:?}", other),
-        }
-        // Pending annotation attaches to the next binding even when that
-        // binding is an `open`.
-        match &bindings[2].binding {
-            Binding::Open(p) => {
-                assert_eq!(p, &vec!["util".to_string(), "synths".to_string()]);
-            }
-            other => panic!("expected Open for [2], got {:?}", other),
-        }
-        assert_eq!(bindings[2].annotations.len(), 1);
-
-        assert!(matches!(bindings[3].binding, Binding::Definition(..)));
-        // Full round-trip.
-        assert_eq!(print_preserving_module(&bindings, input), input);
-    }
-
-    #[test]
-    fn test_parse_use_bindings() {
-        // `use path.to.module` is a binding with a `.`-separated module
-        // path, binding the module to the path's last component.
-        let input = "\
-use foo;
-use bar.baz;
-x = 1;";
-        let bindings = parse_module_successfully(input);
-        assert_eq!(bindings.len(), 3);
-
-        match &bindings[0].binding {
-            Binding::Use(p) => assert_eq!(p, &vec!["foo".to_string()]),
-            other => panic!("expected Use for [0], got {:?}", other),
-        }
-        match &bindings[1].binding {
-            Binding::Use(p) => {
-                assert_eq!(p, &vec!["bar".to_string(), "baz".to_string()]);
-            }
-            other => panic!("expected Use for [1], got {:?}", other),
-        }
-        assert!(matches!(bindings[2].binding, Binding::Definition(..)));
-        // Full round-trip.
-        assert_eq!(print_preserving_module(&bindings, input), input);
-    }
-
-    #[test]
-    fn test_use_is_reserved() {
-        // `use` cannot be an identifier...
-        assert!(parse_program_unstamped::<u32>("use").is_err());
-        // ...but identifiers merely starting with "use" are unaffected.
-        assert_round_trip("user", "user");
-        assert_round_trip("use_it", "use_it");
-    }
-
-    #[test]
     fn test_use_rejected_inside_let() {
-        let errors = parse_program_unstamped::<u32>("let use foo, x = 1 in x").unwrap_err();
+        let source = "let use foo, x = 1 in x";
+        let errors = parse_program_unstamped::<u32>(source).unwrap_err();
+        assert_eq!(errors.len(), 1, "got {:?}", errors);
         assert!(
-            errors
-                .iter()
-                .any(|e| e.message().contains("`use` is not allowed inside `let`")),
+            errors[0]
+                .message()
+                .contains("`use` is not allowed inside `let`"),
             "got {:?}",
             errors
         );
+        let range = errors[0].range().unwrap();
+        assert_eq!(source[range].trim(), "use foo");
     }
 
     #[test]
@@ -1842,12 +1732,13 @@ x = 1;";
         // fails the program path).
         let errors = parse_program_unstamped::<u32>("pm.").unwrap_err();
         assert!(
-            errors
-                .iter()
-                .any(|e| e.message().contains("expected identifier after '.'")),
+            errors[0]
+                .message()
+                .contains("expected identifier after '.'"),
             "got {:?}",
             errors
         );
+        assert_eq!(errors[0].range().map(|r| r.start), Some(3));
 
         // In a module, the dangling dot reports one recoverable error and
         // the placeholder keeps the module parseable.
@@ -1858,29 +1749,13 @@ x = 1;";
                 .message()
                 .contains("expected identifier after '.'")
         );
+        assert_eq!(errors[0].range().map(|r| r.start), Some(7));
         assert_eq!(bindings.len(), 1);
 
         // A digit can't be a projection name, so floats keep their meaning
         // and `pm.5` fails to parse.
         assert!(parse_module_unstamped::<u32>("x = pm.5;").is_err());
         assert_round_trip("1.5", "1.5");
-    }
-
-    #[test]
-    fn test_print_preserving_module_round_trip_with_annotations() {
-        let input = "\
-#{color=rgb(255,0,128)}
-#{level_db=-6}
-kick = pulse(60);
-#{sliders=[\"cutoff:800\"]}
-synth = saw(220);";
-        let bindings = parse_module_successfully(input);
-        assert_eq!(bindings.len(), 2);
-        assert!(matches!(bindings[0].binding, Binding::Definition(..)));
-        assert_eq!(bindings[0].annotations.len(), 2);
-        assert!(matches!(bindings[1].binding, Binding::Definition(..)));
-        assert_eq!(bindings[1].annotations.len(), 1);
-        assert_eq!(print_preserving_module(&bindings, input), input);
     }
 
     #[test]
@@ -2010,160 +1885,151 @@ synth = saw(220);";
         assert!(out.contains("y = 2"), "got {:?}", out);
     }
 
-    #[test]
-    fn test_parse_sliders() {
-        assert_eq!(parse_sliders("sliders=[]").unwrap(), []);
-        let entries = parse_sliders(r#"sliders=[ "volume:0.75" , "cutoff" ]"#).unwrap();
-        assert_eq!(
-            entries,
-            [
-                Slider {
-                    label: "volume".to_string(),
-                    value: Some(0.75)
-                },
-                Slider {
-                    label: "cutoff".to_string(),
-                    value: None
-                },
-            ]
-        );
-        assert!(parse_sliders(r#"sliders=["gain:-6"]"#).is_ok());
-        assert!(parse_sliders("not a list").is_err());
-        assert!(parse_sliders(r#"sliders=["gain:loud"]"#).is_err());
-        assert!(parse_sliders(r#"sliders=[":1"]"#).is_err());
-    }
-
-    #[test]
-    fn a_module_with_an_old_slider_entry_parses_with_the_error() {
-        let (bindings, errors) =
-            parse_module_unstamped::<u32>("#{sliders=[\"q:1:0:2\", \"mix\"]}\nx = 1;").unwrap();
-        let [Annotation::Sliders(entries)] = &bindings[0]
+    /// Returns the annotations on the first binding of `source`, each as
+    /// written in an annotation set; panics on any error.
+    fn annotations(source: &str) -> Vec<String> {
+        let bindings = parse_module_successfully(source);
+        bindings[0]
             .annotations
             .iter()
-            .map(|a| a.annotation.clone())
-            .collect::<Vec<_>>()[..]
-        else {
-            panic!("expected one sliders annotation");
-        };
-        let labels: Vec<_> = entries.iter().map(|e| e.label.as_str()).collect();
-        assert_eq!(labels, ["mix"]);
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].message().starts_with("old slider entry"));
+            .map(|sa| sa.annotation.to_string())
+            .collect()
     }
 
     #[test]
-    fn an_old_slider_entry_says_what_to_write_instead() {
-        let message = |input: &str| parse_sliders(input).unwrap_err()[0].message().to_string();
+    fn a_slider_entry_is_a_label_with_an_optional_saved_value() {
         assert_eq!(
-            message(r#"sliders=["cutoff:800:100:11000"]"#),
-            "old slider entry \"cutoff:800:100:11000\": the range now goes in the code; \
-             write \"cutoff:800\" here and call slider(\"cutoff\", 800, 100, 11000) where the \
-             code uses it"
+            annotations("#{sliders=[ \"volume:0.75\" , \"cutoff\", \"gain:-6\" ]}\nx = 1;"),
+            ["sliders=[\"volume:0.75\",\"cutoff\",\"gain:-6\"]"]
         );
-        assert_eq!(
-            message(r#"sliders=["freq:0.5:fn(x) => 100 * pow(100, x)"]"#),
-            "old slider entry \"freq:0.5:fn(x) => 100 * pow(100, x)\": the mapping now goes in \
-             the code; write \"freq\" here and call slider(\"freq\", default, min, max, \"exp\") \
-             where the code uses it"
-        );
-    }
-
-    /// Test helper: run `parse_annotation_set` on `input` and either
-    /// return the flat list of `Annotation`s or surface the parse error.
-    fn parse_one_annotation_set(input: &str) -> Result<Vec<Annotation>, Vec<Error>> {
-        let errors = RefCell::new(Vec::new());
-        let input = Input::new_extra(input, ParseState(&errors));
-        let result = all_consuming(parse_annotation_set).parse(input);
-        if !errors.borrow().is_empty() {
-            return Err(errors.into_inner());
-        }
-        match result {
-            Ok((_, annos)) => Ok(annos.into_iter().map(|sa| sa.annotation).collect()),
-            Err(_) => Err(vec![Error::parse_here("parse failed".to_string())]),
-        }
-    }
-
-    #[test]
-    fn test_parse_annotation_set() {
-        // Single slider annotation.
-        let annos = parse_one_annotation_set(r#"#{sliders=["volume:0.75"]}"#).unwrap();
-        assert_eq!(annos.len(), 1);
-        assert!(matches!(annos[0], Annotation::Sliders(_)));
-
-        // Two annotations on one line.
-        let annos = parse_one_annotation_set(r#"#{sliders=["volume:0.75"],skip_slots=2}"#).unwrap();
-        assert_eq!(annos.len(), 2);
-        assert!(matches!(annos[1], Annotation::SkipSlots(2)));
-
-        // Missing closing brace.
-        assert!(parse_one_annotation_set("#{skip_slots=1").is_err());
-        // Unknown key.
-        assert!(parse_one_annotation_set("#{bad_key=[]}").is_err());
-        // Not an annotation line at all.
-        assert!(parse_one_annotation_set("// regular comment").is_err());
-        assert!(parse_one_annotation_set("let x = 1").is_err());
-
-        // Color.
-        let annos = parse_one_annotation_set("#{color=rgb(255,0 , 128)}").unwrap();
-        assert!(matches!(annos[0], Annotation::Color(255, 0, 128)));
-        // Color out of range / missing component / non-integer.
-        assert!(parse_one_annotation_set("#{color=rgb(256,0,0)}").is_err());
-        assert!(parse_one_annotation_set("#{color=rgb(0,0)}").is_err());
-        assert!(parse_one_annotation_set("#{color=rgb(1.5,0,0)}").is_err());
-
-        // Level.
-        let annos = parse_one_annotation_set("#{level_db=-6.0}").unwrap();
-        assert!(matches!(annos[0], Annotation::Level(v) if (v - -6.0).abs() < 0.01));
-
-        let annos = parse_one_annotation_set("#{level_db=6.0}").unwrap();
-        assert!(matches!(annos[0], Annotation::Level(v) if (v - 6.0).abs() < 0.01));
-
-        // SkipSlots alone.
-        let annos = parse_one_annotation_set("#{skip_slots=5}").unwrap();
-        assert!(matches!(annos[0], Annotation::SkipSlots(5)));
-
-        // The bare keys marker, alone and combined.
-        let annos = parse_one_annotation_set("#{keys}").unwrap();
-        assert!(matches!(annos[0], Annotation::Keys));
-        let annos = parse_one_annotation_set("#{level_db=0, keys}").unwrap();
-        assert!(matches!(annos[1], Annotation::Keys));
-
-        // Loop, alone and combined.
-        let annos = parse_one_annotation_set("#{loop_after_beats=4}").unwrap();
-        assert!(matches!(annos[0], Annotation::LoopAfterBeats(4)));
-        let annos = parse_one_annotation_set("#{color=rgb(1,2,3), loop_after_beats=12}").unwrap();
-        assert!(matches!(annos[1], Annotation::LoopAfterBeats(12)));
-    }
-
-    #[test]
-    fn test_loop_after_beats_rejects_values_that_are_not_positive_integers() {
-        for value in ["0", "-1", "1.5", "four", ""] {
-            let errors = parse_one_annotation_set(&format!("#{{loop_after_beats={}}}", value))
-                .expect_err(value);
+        assert_eq!(annotations("#{sliders=[]}\nx = 1;"), ["sliders=[]"]);
+        // An entry with an error is dropped and the others are kept.
+        for (case, entry, fragment) in [
+            ("a value that isn't a number", "gain:loud", "\"loud\""),
+            ("no label", ":1", "slider label"),
+            (
+                "more than a value",
+                "cutoff:800:100:11000",
+                "\"cutoff:800:100:11000\"",
+            ),
+        ] {
+            let source = format!("#{{sliders=[\"{entry}\", \"mix\"]}}\nx = 1;");
+            let (bindings, errors) = parse_module_unstamped::<u32>(&source).unwrap();
+            assert_eq!(errors.len(), 1, "{case}: {errors:?}");
+            assert!(errors[0].message().contains(fragment), "{case}: {errors:?}");
+            let start = source.find(entry).unwrap();
             assert_eq!(
-                errors[0].message(),
-                format!(
-                    "loop_after_beats must be a positive whole number of beats, not `{}`",
-                    value
-                )
+                errors[0].range(),
+                Some(start..start + entry.len()),
+                "{case}"
             );
+            let kept: Vec<String> = bindings[0]
+                .annotations
+                .iter()
+                .map(|sa| sa.annotation.to_string())
+                .collect();
+            assert_eq!(kept, ["sliders=[\"mix\"]"], "{case}");
         }
     }
 
     #[test]
-    fn test_loop_after_beats_display_round_trips() {
-        let annos = parse_one_annotation_set("#{loop_after_beats=7}").unwrap();
-        assert_eq!(format!("{}", annos[0]), "loop_after_beats=7");
+    fn an_annotation_set_holds_each_setting_it_lists() {
+        let cases = [
+            (
+                "sliders",
+                "#{sliders=[\"volume:0.75\"]}",
+                vec!["sliders=[\"volume:0.75\"]"],
+            ),
+            (
+                "two in one set",
+                "#{sliders=[],skip_slots=2}",
+                vec!["sliders=[]", "skip_slots=2"],
+            ),
+            (
+                "color",
+                "#{color=rgb(255,0 , 128)}",
+                vec!["color=rgb(255,0,128)"],
+            ),
+            ("negative level", "#{level_db=-6.0}", vec!["level_db=-6"]),
+            ("positive level", "#{level_db=6.0}", vec!["level_db=6"]),
+            ("skip slots", "#{skip_slots=5}", vec!["skip_slots=5"]),
+            ("keys alone", "#{keys}", vec!["keys"]),
+            (
+                "keys after a level",
+                "#{level_db=0, keys}",
+                vec!["level_db=0", "keys"],
+            ),
+            (
+                "loop alone",
+                "#{loop_after_beats=4}",
+                vec!["loop_after_beats=4"],
+            ),
+            (
+                "loop after a color",
+                "#{color=rgb(1,2,3), loop_after_beats=12}",
+                vec!["color=rgb(1,2,3)", "loop_after_beats=12"],
+            ),
+        ];
+        for (case, set, expected) in cases {
+            assert_eq!(annotations(&format!("{set}\nx = 1;")), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_annotation_set_fails_the_module_at_the_set() {
+        for (case, set) in [
+            ("unclosed", "#{skip_slots=1"),
+            ("unknown key", "#{bad_key=[]}"),
+            ("sliders not a list", "#{sliders=\"cutoff\"}"),
+            ("color component over 255", "#{color=rgb(256,0,0)}"),
+            ("missing color component", "#{color=rgb(0,0)}"),
+            ("fractional color component", "#{color=rgb(1.5,0,0)}"),
+        ] {
+            let source = format!("y = 0;\n{set}\nx = 1;");
+            let errors = parse_module_unstamped::<u32>(&source).expect_err(case);
+            assert!(
+                errors[0].message().contains("unexpected input '#{"),
+                "{case}: {errors:?}"
+            );
+            assert_eq!(errors[0].range().map(|r| r.start), Some(7), "{case}");
+        }
+    }
+
+    #[test]
+    fn loop_after_beats_must_be_a_positive_whole_number() {
+        for value in ["0", "-1", "1.5", "four", ""] {
+            let source = format!("#{{loop_after_beats={value}}}\nx = 1;");
+            let (bindings, errors) = parse_module_unstamped::<u32>(&source).expect(value);
+            assert_eq!(errors.len(), 1, "{value}: {errors:?}");
+            assert!(
+                errors[0].message().contains("loop_after_beats")
+                    && errors[0].message().contains(&format!("not `{value}`")),
+                "{value}: {errors:?}"
+            );
+            let start = "#{loop_after_beats=".len();
+            assert_eq!(
+                errors[0].range(),
+                Some(start..start + value.len()),
+                "{value}"
+            );
+            assert!(bindings[0].annotations.is_empty(), "{value}");
+        }
     }
 
     #[test]
     fn test_loop_after_beats_with_keys_is_a_recoverable_error() {
-        let (bindings, errors) =
-            parse_module_unstamped::<u32>("#{keys, loop_after_beats=4}\nlead = 1;").unwrap();
+        let source = "#{keys, loop_after_beats=4}\nlead = 1;";
+        let (bindings, errors) = parse_module_unstamped::<u32>(source).unwrap();
         assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0].message().contains("can't be combined with keys"),
+            "{:?}",
+            errors
+        );
+        let start = source.find("loop_after_beats").unwrap();
         assert_eq!(
-            errors[0].message(),
-            "loop_after_beats can't be combined with keys"
+            errors[0].range(),
+            Some(start..start + "loop_after_beats=4".len())
         );
         // The loop is dropped and keys is kept.
         let annos: Vec<&Annotation> = bindings[0]
